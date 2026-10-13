@@ -13,14 +13,17 @@ internal static class StartMenuShortcut
     public static void Ensure(string name, string exe, string aumid)
     {
         string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), name + ".lnk");
-        var link = (IShellLinkW)new ShellLink();
         if (File.Exists(path))
         {
-            ((IPersistFile)link).Load(path, 0);
+            var current = (IShellLinkW)new ShellLink();
+            ((IPersistFile)current).Load(path, 0);
             var sb = new System.Text.StringBuilder(1024);
-            link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
+            current.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
             if (string.Equals(sb.ToString(), exe, StringComparison.OrdinalIgnoreCase)) return;
         }
+        // A fresh object for the write: one loaded read-only refuses SetValue (STG_E_ACCESSDENIED,
+        // measured when an older copy of the app had made the shortcut).
+        var link = (IShellLinkW)new ShellLink();
         link.SetPath(exe);
         link.SetWorkingDirectory(Path.GetDirectoryName(exe)!);
         link.SetDescription(name);
