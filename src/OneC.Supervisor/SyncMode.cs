@@ -12,11 +12,12 @@ namespace OneC.Supervisor;
 
 /// <summary>
 /// <c>run --sync-config f.json</c>: the sync engine inside the Supervisor, controlled through
-/// <c>/v1/sync</c>. Targets allowed here (D-2): the in-memory stub, or a backend on a loopback
-/// address (the isolated local instance of S12). A shared dev backend needs the developer's go and
-/// the signed-in user's token, and is not wired here.
+/// <c>/v1/sync</c>. Targets: the in-memory stub, a backend on a loopback address (the isolated local
+/// instance of S12), the S12 dev backend/1c ("dev"), and "next" — the Rust onec module on AIBA Next
+/// (development only) with the signed-in user's token (<see cref="NextBackend"/>; "session" = the
+/// app's data folder, "cloud" = the environment key, each base's "connectionId" = its Rust connection).
 /// <code>
-/// { "db": null | "path\\sync.db", "target": "stub" | "http://127.0.0.1:18041", "secrets": "…json (local target)",
+/// { "db": null | "path\\sync.db", "target": "stub" | "next" | "http://127.0.0.1:18041", "secrets": "…json (local target)",
 ///   "bases": [ { "name": "kansler", "connectionId": "…",
 ///                "tables": [ { "table": "Catalog_Банки", "name": "Банки", "family": "catalog", "isMovement": false,
 ///                              "from": "2025-01-01", "refreshEveryMinutes": 60 } ] } ] }
@@ -35,8 +36,10 @@ internal static class SyncMode
             foreach (var b in cfg["bases"]!.AsArray().OfType<JsonObject>())
             {
                 string name = (string)b["name"]!;
+                // "next" names no host: the environment key does (a connection id is only unique inside one).
+                string spec = targetSpec == NextBackend.Spec ? $"{targetSpec}:{(string?)cfg["cloud"]}" : targetSpec;
                 string outcome = TargetBinding.Apply(TargetBinding.FileFor(dbPath), name,
-                    TargetBinding.Identity(targetSpec, (string?)b["connectionId"] ?? name), dbPath, (bool?)cfg["switch"] == true, DateTimeOffset.UtcNow);
+                    TargetBinding.Identity(spec, (string?)b["connectionId"] ?? name), dbPath, (bool?)cfg["switch"] == true, DateTimeOffset.UtcNow);
                 Console.Error.WriteLine($"sync: {name} → {targetSpec} ({outcome})");
             }
         var db = SyncDb.Open(dbPath);
@@ -58,6 +61,26 @@ internal static class SyncMode
             RebuildRefusal = (bool?)cfg["allowRebuild"] == true ? null
                 : "copying a table again deletes its rows on the shared dev backend: disabled for S12 unless the developer sets allowRebuild";
         }
+        else if (targetSpec == NextBackend.Spec)
+        {
+            // The desktop's real target: every linked base into its own Rust connection on AIBA Next (dev only).
+            var ids = cfg["bases"]!.AsArray().OfType<JsonObject>()
+                .Select(b => (string?)b["connectionId"] ?? throw new ArgumentException($"sync next target: base {(string?)b["name"]} has no \"connectionId\"")).ToList();
+            if (ids.Count == 0) throw new ArgumentException("sync next target: no base");
+            if ((bool?)cfg["allowWithOldConnector"] == true) throw new ArgumentException("sync next target: allowWithOldConnector is refused on a shared server (D-1)");
+            var next = NextBackend.Connect((string?)cfg["session"] ?? throw new ArgumentException("sync next target: \"session\" (the app's data folder) missing"),
+                                           (string?)cfg["cloud"] ?? throw new ArgumentException("sync next target: \"cloud\" (the environment key) missing"),
+                                           ids, Http,
+                                           (cfg["allowedHosts"] as JsonArray)?.Select(h => (string?)h ?? "").ToList()).Target;
+            target = next;
+            // Writes AIBA queued for these bases: one runner per base, each leasing only its own connection's
+            // commands with the user's token. Off unless the app says so — writes are never implied by sync.
+            if ((bool?)cfg["commands"] == true)
+                foreach (var b in cfg["bases"]!.AsArray().OfType<JsonObject>())
+                    StartCommands(new CommandRunner(sup, next.Connection((string)b["connectionId"]!), (string)b["name"]!));
+            // Copying a table again deletes its rows on the shared server first: not from the desktop yet.
+            RebuildRefusal = "copying a table again deletes its rows on the shared server: not enabled from the desktop yet";
+        }
         else if (targetSpec.StartsWith(RustBackend.Scheme, StringComparison.Ordinal))
         {
             // R3: the Rust onec module, local instance only; one Rust connection per base (its connectionId).
@@ -67,10 +90,7 @@ internal static class SyncMode
             target = rust;
             // R9: normal writes from the cloud — off unless this run says so (writes are never implied by sync).
             if ((bool?)cfg["commands"] == true)
-            {
-                Commands = new CommandRunner(sup, rust, (string)cfg["bases"]![0]!["name"]!);
-                Commands.Start();
-            }
+                StartCommands(new CommandRunner(sup, rust, (string)cfg["bases"]![0]!["name"]!));
         }
         else
         {
@@ -104,7 +124,8 @@ internal static class SyncMode
         {
             RebuildRefusal = RebuildRefusal,
             // Rust only: its status route marks the base online; other targets keep their behaviour.
-            ReportStatusEvery = targetSpec.StartsWith(RustBackend.Scheme, StringComparison.Ordinal) ? TimeSpan.FromSeconds(60) : null
+            ReportStatusEvery = targetSpec.StartsWith(RustBackend.Scheme, StringComparison.Ordinal) || targetSpec == NextBackend.Spec
+                ? TimeSpan.FromSeconds(60) : null
         };
         host.Start();
         return (host, db);
@@ -129,8 +150,15 @@ internal static class SyncMode
                 t["refreshEveryMinutes"] is JsonValue m ? TimeSpan.FromMinutes(m.GetValue<double>()) : null);
         }).DistinctBy(t => t.Table, StringComparer.Ordinal).ToList();
 
-    /// <summary>The command runner of a Rust target with <c>"commands": true</c>; null otherwise.</summary>
-    public static CommandRunner? Commands { get; private set; }
+    /// <summary>The command runners of a Rust or Next target with <c>"commands": true</c> (one per base); empty otherwise.</summary>
+    public static IReadOnlyList<CommandRunner> Commands => _commands;
+    private static readonly List<CommandRunner> _commands = new();
+
+    private static void StartCommands(CommandRunner runner)
+    {
+        _commands.Add(runner);
+        runner.Start();
+    }
 
     /// <summary>The sync target's HTTP calls (timings, sizes) and the S12 fault switches.</summary>
     public static HttpFaults Http { get; private set; } = new();

@@ -64,9 +64,11 @@ public sealed partial class InfobasesPage : Page
         var (title, pill) = SyncText.State(b);
         int done = b["tablesDone"]?.GetValue<int>() ?? 0, total = b["tablesTotal"]?.GetValue<int>() ?? 0;
         int dead = b["deadLetters"]?.GetValue<int>() ?? 0;
-        string detail = dead > 0 ? $"{SyncText.Count(dead, "thing")} to decide · test target"
-                      : (string)b["mode"]! == "snapshot" ? "copying to the test target"
-                      : $"{total} tables · test target";
+        bool aiba = App.SyncTarget == "next";
+        string where = aiba ? "AIBA" : "test target";
+        string detail = dead > 0 ? $"{SyncText.Count(dead, "thing")} to decide · {where}"
+                      : (string)b["mode"]! == "snapshot" ? (aiba ? "copying to AIBA" : "copying to the test target")
+                      : $"{total} tables · {where}";
         return (pill, title, detail, (string)b["mode"]! == "snapshot" && total > 0 ? 100.0 * done / total : null);
     }
 

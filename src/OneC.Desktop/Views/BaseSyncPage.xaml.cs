@@ -51,6 +51,10 @@ public sealed partial class BaseSyncPage : Page
     {
         base.OnNavigatedTo(e);
         var next = e.Parameter as string;
+        if (App.SyncTarget == "next")
+            TargetNote.Text = App.MyLinks().Any(l => l.BaseName.Equals(next, StringComparison.OrdinalIgnoreCase))
+                ? $"Sync copies this base into AIBA ({App.Cloud.Env.Root.Host}) as {App.Cloud.Session?.DisplayName ?? "you"}."
+                : "This base is not in AIBA yet, so it does not sync. Add it on the Infobases page (Add infobase).";
         if (next != _base)
         {
             _base = next;

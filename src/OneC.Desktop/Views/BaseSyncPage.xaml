@@ -27,7 +27,7 @@
             </Button>
             <StackPanel Grid.Column="1">
                 <TextBlock x:Name="BaseTitle" Text="Sync" Style="{StaticResource PageTitleStyle}" TextTrimming="CharacterEllipsis" />
-                <TextBlock Style="{StaticResource PageSubtitleStyle}" TextWrapping="Wrap"
+                <TextBlock x:Name="TargetNote" Style="{StaticResource PageSubtitleStyle}" TextWrapping="Wrap"
                            Text="For now sync copies to a test target on this computer. Nothing is sent to AIBA yet." />
             </StackPanel>
             <Button x:Name="PauseButton" Grid.Column="2" VerticalAlignment="Top" Margin="0,8,0,0" Click="Pause_Click" Visibility="Collapsed" MinWidth="110">

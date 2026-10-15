@@ -13,6 +13,15 @@ namespace OneC.Cloud;
 ///   - 401 → one refresh (<c>POST {api}/auth/refresh</c>, same refresh token back), one retry;
 ///     never for <c>/auth/*</c>; a failed refresh signs out;
 ///   - companies: <c>{api}/company/</c>, paged; 1C links: <c>{1c}/onec</c> on backend/1c.
+/// On AIBA Next (<see cref="CloudEnvironment.IsNext"/>, aiba-next platform/src/modules/auth.rs):
+///   - login: JSON POST <c>/api/v2/auth/login</c> (username, password, <c>client: "connector"</c>) →
+///     a 12 h access token (claims sub = username, tenant) + a 30-day refresh token in the body;
+///   - refresh: JSON POST <c>/api/v2/auth/refresh</c> — the refresh token is ONE-USE: each refresh returns a
+///     new one, and showing a spent one again ends the whole session ("reuse"). The app and its sync engine
+///     (another process) share the session, so a refresh runs under a cross-process lock and first re-reads
+///     the stored session: whoever refreshed already, the other adopts its tokens instead of reusing;
+///   - companies: <c>/api/v2/companies/</c> <c>{items, count}</c>; 1C records: the BFF's <c>/api/v2/1c/onec</c>
+///     pipe to the tenant's onec module (same shapes as backend/1c).
 /// Never logs request bodies, tokens or the /user/me body (it carries third-party OAuth tokens).
 /// </summary>
 public sealed class CloudClient : IDisposable
@@ -52,9 +61,11 @@ public sealed class CloudClient : IDisposable
         return digits.Length == 0 ? "" : "+" + digits;
     }
 
-    public async Task<CloudSession> LoginAsync(string phone, string password, CancellationToken ct = default)
+    /// <param name="login">The phone number on the legacy cloud; the AIBA username on AIBA Next.</param>
+    public async Task<CloudSession> LoginAsync(string login, string password, CancellationToken ct = default)
     {
-        string e164 = NormalizePhone(phone);
+        if (Env.IsNext) return await LoginNextAsync(login.Trim(), password, ct);
+        string e164 = NormalizePhone(login);
         using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(Env.ApiBase, "auth/login"))
         {
             Content = new FormUrlEncodedContent(new Dictionary<string, string>
@@ -90,6 +101,39 @@ public sealed class CloudClient : IDisposable
         return Session;
     }
 
+    private async Task<CloudSession> LoginNextAsync(string username, string password, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(Env.ApiBase, "auth/login"))
+        {
+            Content = JsonContent.Create(new { username, password, client = "connector", device_name = Environment.MachineName })
+        };
+        req.Headers.Add("X-Device-Id", _deviceId);
+        using var resp = await _http.SendAsync(req, ct);
+        var body = await ReadJson(resp, ct);
+        // Every wrong login or password is one 401, by design (no user enumeration).
+        if (resp.StatusCode == HttpStatusCode.Unauthorized)
+            throw new CloudException(401, "auth.password_incorrect", "Wrong login or password.");
+        if (!resp.IsSuccessStatusCode) throw Error(resp.StatusCode, body);
+        if (body?["mfa_required"] is not null || body?["challenge"] is not null)
+            throw new CloudException(403, "auth.mfa_required",
+                "This account signs in with a second step (a code). AIBA Connector cannot do that yet: use an account without it.");
+        Session = NextSession(body, null) ?? throw new CloudException(0, "bad_response", "The login answer had no token.");
+        _store.Save(Session);
+        return Session;
+    }
+
+    /// <summary>A session from an AIBA Next login/refresh answer; the user id is the token's <c>sub</c> (the username).</summary>
+    private CloudSession? NextSession(JsonNode? body, CloudSession? before)
+    {
+        if (body?["access_token"]?.GetValue<string>() is not { Length: > 0 } access) return null;
+        string refresh = body["refresh_token"]?.GetValue<string>() is { Length: > 0 } r ? r : before?.RefreshToken ?? "";
+        string user = JwtSubject(access) ?? OneCRecord.Str(body["username"]) ?? "";
+        if (user.Length == 0) return null;
+        string name = OneCRecord.Str(body["display_name"])?.Trim() ?? "";
+        int sp = name.IndexOf(' ');
+        return new CloudSession(Env.Key, user, user, sp > 0 ? name[..sp] : name, sp > 0 ? name[(sp + 1)..] : "", access, refresh);
+    }
+
     /// <summary>
     /// Local sign-out, as the old app does (it never calls the server logout, which needs an
     /// fsm_token — spec open question 6). backend/1c checks only signature + expiry, so the
@@ -112,11 +156,24 @@ public sealed class CloudClient : IDisposable
     private async Task<bool> RefreshAsync(string staleAccess, CancellationToken ct)
     {
         await _refreshGate.WaitAsync(ct);
+        FileStream? crossProcess = null;
         try
         {
             var s = Session;
             if (s is null) return false;
             if (s.AccessToken != staleAccess) return true;              // another call already refreshed
+            // The sync engine (another process) uses the same session: one refresh at a time, and
+            // whoever comes second takes the tokens the first one stored (AIBA Next spends a refresh
+            // token on use — sending it twice would end the session).
+            crossProcess = await LockAsync(Path.Combine(_store.Dir, "session.lock"), ct);
+            var stored = _store.Load(Env.Key);
+            // Signed out (or another user signed in) meanwhile, in the other process: this session is over.
+            if (stored is null || stored.UserId != s.UserId) return false;
+            if (stored.AccessToken != staleAccess)
+            {
+                Session = stored;
+                return true;
+            }
             using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(Env.ApiBase, "auth/refresh"))
             {
                 Content = JsonContent.Create(new { refresh_token = s.RefreshToken })
@@ -125,14 +182,38 @@ public sealed class CloudClient : IDisposable
             using var resp = await _http.SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode) return false;
             var body = await ReadJson(resp, ct);
-            if (body?["access_token"]?.GetValue<string>() is not { Length: > 0 } access) return false;
-            string refresh = body["refresh_token"]?.GetValue<string>() is { Length: > 0 } r ? r : s.RefreshToken;
-            Session = s with { AccessToken = access, RefreshToken = refresh };
+            if (Env.IsNext)
+            {
+                if (NextSession(body, s) is not { } fresh || fresh.UserId != s.UserId) return false;
+                Session = fresh;
+            }
+            else
+            {
+                if (body?["access_token"]?.GetValue<string>() is not { Length: > 0 } access) return false;
+                string refresh = body["refresh_token"]?.GetValue<string>() is { Length: > 0 } r ? r : s.RefreshToken;
+                Session = s with { AccessToken = access, RefreshToken = refresh };
+            }
             _store.Save(Session);
             return true;
         }
         catch (HttpRequestException) { return false; }
-        finally { _refreshGate.Release(); }
+        finally
+        {
+            crossProcess?.Dispose();
+            _refreshGate.Release();
+        }
+    }
+
+    /// <summary>An exclusive lock shared by every process on this data folder (the file stays; only the open handle locks).</summary>
+    private static async Task<FileStream> LockAsync(string path, CancellationToken ct)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var until = DateTime.UtcNow.AddSeconds(60);
+        while (true)
+        {
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (DateTime.UtcNow < until) { await Task.Delay(100, ct); }
+        }
     }
 
     /// <summary>Sends with the current token; on 401 refreshes once and retries once.</summary>
@@ -164,6 +245,15 @@ public sealed class CloudClient : IDisposable
     public async Task<List<CloudCompany>> CompaniesAsync(CancellationToken ct = default)
     {
         var list = new List<CloudCompany>();
+        if (Env.IsNext)
+        {
+            // One answer, no paging: an admin gets every company of the tenant, a user the ones they work for.
+            var all = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, new Uri(Env.ApiBase, "companies/")), ct);
+            foreach (var c in all?["items"]?.AsArray() ?? new JsonArray())
+                list.Add(new CloudCompany(OneCRecord.Str(c!["id"]) ?? "", OneCRecord.Str(c["name"]) ?? "",
+                                          OneCRecord.Str(c["inn"]) ?? "", OneCRecord.Str(c["legal_form"]) ?? "", false));
+            return list;
+        }
         for (int page = 1, pages = 1; page <= pages && page <= 100; page++)
         {
             int p = page;

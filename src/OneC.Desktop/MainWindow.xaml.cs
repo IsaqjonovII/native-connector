@@ -272,7 +272,8 @@ public sealed partial class MainWindow : Window
     private async Task Heartbeat(bool stopping)
     {
         var links = App.MyLinks();
-        if (!App.Cloud.SignedIn || links.Count == 0) return;
+        // AIBA Next: the sync engine itself reports each base online (sync API /status, every 60 s).
+        if (!App.Cloud.SignedIn || links.Count == 0 || App.Cloud.Env.IsNext) return;
         var ready = _readyBases;
         try { await OneC.Cloud.StatusHeartbeat.BeatAsync(App.Cloud, links, b => !stopping && ready.Contains(b)); }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { App.Log("cloud heartbeat: " + ex.Message); }

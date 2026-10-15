@@ -52,6 +52,8 @@ public partial class App : Application
         Window?.DispatcherQueue.TryEnqueue(async () =>
         {
             CloudChanged?.Invoke(null, EventArgs.Empty);
+            // Signed in or out: linked bases start or stop syncing into AIBA (WriteSyncConfig).
+            _ = RestartSupervisorAsync();
             await LoadCompaniesAsync();
         });
 
@@ -217,21 +219,42 @@ public partial class App : Application
             });
 
     /// <summary>
-    /// The sync config for the connected bases: the local test target, the sync state in the data
-    /// folder, and each base's tables (tables a base does not have are skipped by the engine).
+    /// The sync config. Signed in to AIBA Next with bases linked to its 1C records: those bases sync
+    /// into AIBA (the tenant's onec module, as the signed-in user; each base into its record), with
+    /// their own sync state per environment, and run the 1C writes AIBA queued for them. Otherwise every base syncs to the local test target, as
+    /// before. Each base's tables come along (tables a base does not have are skipped by the engine).
     /// Rewritten on every start, so the pre-rename <c>sync2.json</c> holds nothing worth moving.
     /// </summary>
     private static string WriteSyncConfig()
     {
-        var cfg = new System.Text.Json.Nodes.JsonObject
-        {
-            ["db"] = Path.Combine(DataDir, "sync", "sync.db"),
-            ["target"] = "stub",
-            ["bases"] = new System.Text.Json.Nodes.JsonArray(Bases.Bases.Select(b => (System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject
+        var linked = Cloud.Env.IsNext && Cloud.SignedIn
+            ? Bases.Bases.Select(b => (Base: b, Link: MyLinks().FirstOrDefault(l => l.BaseName.Equals(b.Name, StringComparison.OrdinalIgnoreCase))))
+                         .Where(x => x.Link is not null).ToList()
+            : new();
+        var cfg = linked.Count > 0
+            ? new System.Text.Json.Nodes.JsonObject
             {
-                ["name"] = b.Name, ["connectionId"] = b.Name, ["tables"] = SyncTables(b.Name)
-            }).ToArray())
-        };
+                ["db"] = Path.Combine(DataDir, "sync", Cloud.Env.Key + ".db"),
+                ["target"] = "next",
+                ["cloud"] = Cloud.Env.Key,
+                ["session"] = DataDir,
+                // Writes AIBA queued for a linked base run here (the module accepts them only from the service).
+                ["commands"] = true,
+                ["bases"] = new System.Text.Json.Nodes.JsonArray(linked.Select(x => (System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject
+                {
+                    ["name"] = x.Base.Name, ["connectionId"] = x.Link!.OneCId, ["tables"] = SyncTables(x.Base.Name)
+                }).ToArray())
+            }
+            : new System.Text.Json.Nodes.JsonObject
+            {
+                ["db"] = Path.Combine(DataDir, "sync", "sync.db"),
+                ["target"] = "stub",
+                ["bases"] = new System.Text.Json.Nodes.JsonArray(Bases.Bases.Select(b => (System.Text.Json.Nodes.JsonNode)new System.Text.Json.Nodes.JsonObject
+                {
+                    ["name"] = b.Name, ["connectionId"] = b.Name, ["tables"] = SyncTables(b.Name)
+                }).ToArray())
+            };
+        SyncTarget = (string)cfg["target"]!;
         string path = Path.Combine(DataDir, "sync.json");
         Directory.CreateDirectory(DataDir);
         File.WriteAllText(path, cfg.ToJsonString());
@@ -321,6 +344,11 @@ public partial class App : Application
         if (Arg("demo-toasts") is not null)
             foreach (var k in new[] { NoticeKind.Error, NoticeKind.Warning, NoticeKind.Success })
                 Window.ShowToast(k, k + " sample", "This is how AIBA Connector tells you about " + k.ToString().ToLowerInvariant() + " events.");
+        // A base linked or unlinked on AIBA Next starts or stops syncing into it.
+        Links.Changed += (_, _) =>
+        {
+            if (Cloud.Env.IsNext) Window?.DispatcherQueue.TryEnqueue(() => _ = RestartSupervisorAsync());
+        };
         _ = RestartSupervisorAsync();
         _ = LoadCompaniesAsync();                       // restored session → header company picker
     }
@@ -386,12 +414,15 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// (Re)starts the supervisor with the current base list. Called after any edit. Sync always runs
-    /// for the connected bases (user 2026-10-03, D50) — still to the local test target only, nothing
-    /// is uploaded to AIBA until the developer's go (D-2).
+    /// (Re)starts the supervisor with the current base list. Called after any edit, sign-in, sign-out
+    /// and link change. Sync always runs for the connected bases (user 2026-10-03, D50): into AIBA Next
+    /// for linked bases while signed in there, else to the local test target (<see cref="WriteSyncConfig"/>).
     /// </summary>
     public static Task RestartSupervisorAsync() =>
         Supervisor.StartAsync(Bases.SupervisorPayload(), default, Bases.Bases.Count > 0 ? WriteSyncConfig() : null);
+
+    /// <summary>Where the running sync sends rows: "next" (AIBA) or "stub" (the local test target).</summary>
+    public static string SyncTarget { get; private set; } = "stub";
 
     public static void Log(string line)
     {

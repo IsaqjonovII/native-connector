@@ -252,6 +252,6 @@ public class CloudTests : IAsyncLifetime
         File.WriteAllText(Path.Combine(_dir, "cloud.json"),
             JsonSerializer.Serialize(new { label = "Stub", apiBase = "http://127.0.0.1:5/api/v1", oneCBase = "http://127.0.0.1:5/api/v2" }));
         Assert.Equal("Stub", CloudEnvironment.Custom(_dir)!.Label);
-        Assert.Equal(CloudEnvironment.Prod, CloudEnvironment.Find(_dir, null));
+        Assert.Equal(CloudEnvironment.DevNext, CloudEnvironment.Find(_dir, null));
     }
 }

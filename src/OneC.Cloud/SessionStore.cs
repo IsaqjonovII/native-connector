@@ -55,10 +55,15 @@ public sealed class SessionStore
         try { File.Delete(SessionPath); } catch (IOException) { }
     }
 
-    /// <summary><c>cloud-settings.json</c>: the environment and, per (env, user), the chosen company.</summary>
+    /// <summary>
+    /// <c>cloud-settings.json</c>: the environment and, per (env, user), the chosen company. The environment
+    /// is <c>CloudEnv</c>, set only by an explicit switch; the older <c>Env</c> held the legacy default
+    /// ("prod") written with every company choice, so it is no longer read — every copy starts on
+    /// AIBA Next (<see cref="CloudEnvironment.DevNext"/>).
+    /// </summary>
     private sealed class Settings
     {
-        public string Env { get; set; } = CloudEnvironment.Prod.Key;
+        public string? CloudEnv { get; set; }
         public Dictionary<string, string> Company { get; set; } = new();
     }
 
@@ -75,12 +80,12 @@ public sealed class SessionStore
 
     private void WriteSettings(Settings s) => Write(SettingsPath, JsonSerializer.Serialize(s, Json));
 
-    public string LoadEnvKey() => ReadSettings().Env is { Length: > 0 } e ? e : CloudEnvironment.Prod.Key;
+    public string LoadEnvKey() => ReadSettings().CloudEnv is { Length: > 0 } e ? e : CloudEnvironment.DevNext.Key;
 
     public void SaveEnvKey(string key)
     {
         var s = ReadSettings();
-        s.Env = key;
+        s.CloudEnv = key;
         WriteSettings(s);
     }
 

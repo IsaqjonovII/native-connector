@@ -86,7 +86,7 @@ public static class Program
                                                          unplaceable = sup.Unplaceable.Select(u => new { name = u.Base.Name, reason = u.Reason }) }));
         Console.Out.Flush();
         await Task.Run(() => { while (Console.In.ReadLine() is not null) { } });
-        if (SyncMode.Commands is { } commands) await commands.DisposeAsync();
+        foreach (var commands in SyncMode.Commands) await commands.DisposeAsync();
         if (sync is { } s)
         {
             await s.Host.StopAsync();
