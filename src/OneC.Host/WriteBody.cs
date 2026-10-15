@@ -42,7 +42,55 @@ public sealed class WriteRejected : Exception
 
     public static WriteRejected MarkerInFlight(string marker) =>
         new($"another write with marker '{marker}' is still running", unprocessable: false) { InFlight = true };
+
+    /// <summary>
+    /// The base's write gate stayed full: nothing was started, so this is "busy, try again" (layer Busy,
+    /// retryable) — never a final refusal (QA 2026-10-14: a full gate used to end a v2 write as failed).
+    /// </summary>
+    public static WriteRejected GateFull(string message) => new(message, unprocessable: false) { InFlight = true };
 }
+
+/// <summary>
+/// Write v2 marker tokens (1c-arch WRITE_V2_CONTRACT.md §1). The onec module owns the token,
+/// <c>AIBA_&lt;APP&gt;_&lt;HASH&gt;</c>, and only requires the Комментарий to CONTAIN it as a whole word —
+/// the rest of the wording is the cloud's (Sotuv's accountants refused a comment that starts with
+/// <c>AIBA_</c>). A document is AIBA's when its comment starts with the host's prefix (the first
+/// generation) or contains a token.
+/// </summary>
+public static class Markers
+{
+    // Exactly the shape the module generates (10 base32 chars, an optional step suffix S1..S9): a looser
+    // shape would make a customer's own comment such as «Сторно AIBA_BANK_123456: …» look like AIBA's
+    // (QA 2026-10-14) and open it to update / mark-for-deletion.
+    private static readonly Regex Token = new(@"^AIBA_[A-Z]{1,6}_[A-Z2-7]{10}(S[1-9])?$", RegexOptions.CultureInvariant);
+    private static readonly Regex AnyToken = new(@"(?<![A-Za-z0-9_])AIBA_[A-Z]{1,6}_[A-Z2-7]{10}(S[1-9])?(?![A-Za-z0-9_])", RegexOptions.CultureInvariant);
+
+    public static bool IsToken(string? s) => s is not null && Token.IsMatch(s);
+
+    /// <summary><paramref name="comment"/> contains <paramref name="token"/> with no letter, digit or underscore on either side.</summary>
+    public static bool ContainsToken(string? comment, string token)
+    {
+        if (string.IsNullOrEmpty(comment) || string.IsNullOrEmpty(token)) return false;
+        for (int at = comment.IndexOf(token, StringComparison.Ordinal); at >= 0;
+             at = comment.IndexOf(token, at + 1, StringComparison.Ordinal))
+        {
+            int end = at + token.Length;
+            bool before = at > 0 && Word(comment[at - 1]);
+            bool after = end < comment.Length && Word(comment[end]);
+            if (!before && !after) return true;
+        }
+        return false;
+    }
+
+    /// <summary>The comment marks an AIBA document: it starts with the prefix or carries a token.</summary>
+    public static bool IsOwnedComment(string? comment, string prefix) =>
+        comment is not null && (comment.StartsWith(prefix, StringComparison.Ordinal) || AnyToken.IsMatch(comment));
+
+    private static bool Word(char c) => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_';
+}
+
+/// <summary><c>_fillFromBasis</c>: the document 1C fills the new one from (<c>Заполнить(Основание)</c>).</summary>
+public sealed record FillBasis(string DocType, string Ref);
 
 /// <summary>
 /// The old adapter's create body (СоздатьДокумент, main.os:15158), parsed and checked before any
@@ -50,6 +98,10 @@ public sealed class WriteRejected : Exception
 /// <c>_idempotencyMarker</c> directive. Changed (D38): a body that is not a JSON object, a bad
 /// date, a missing AIBA marker or an unsupported directive is refused here instead of producing
 /// an empty or half-built document.
+/// <para>Write v2 directives: <c>_autofill:false</c> (no fill-empty step), <c>_fillFromBasis</c>
+/// (1C fills the document from another one first), <c>_strict:true</c> (an attribute or section the
+/// document does not have is an error, not a warning). Any other <c>_</c> key is refused: a directive
+/// this host does not know is never dropped in silence.</para>
 /// </summary>
 public sealed record DocumentWriteBody(
     DateTime Date,
@@ -62,6 +114,14 @@ public sealed record DocumentWriteBody(
 {
     public const string CommentField = "Комментарий";
 
+    /// <summary>False when the body said <c>_autofill:false</c>: the module built every field, the host guesses none.</summary>
+    public bool Autofill { get; init; } = true;
+
+    /// <summary><c>_strict:true</c>: an unknown attribute, section or column refuses the write.</summary>
+    public bool Strict { get; init; }
+
+    public FillBasis? FillFromBasis { get; init; }
+
     /// <summary><c>AIBA_&lt;KIND&gt;_&lt;id&gt;</c>: the marker as it appears before the colon in Комментарий.</summary>
     private static readonly Regex Marker = new(@"^AIBA_[^\s:]+$", RegexOptions.CultureInvariant);
 
@@ -69,6 +129,8 @@ public sealed record DocumentWriteBody(
     {
         DateTime? date = null;
         string? number = null, comment = null, marker = null;
+        bool autofill = true, strict = false;
+        FillBasis? basis = null;
         var header = new List<KeyValuePair<string, JsonNode>>();
         var tabular = new List<KeyValuePair<string, IReadOnlyList<JsonObject>>>();
         var diagnostics = new List<WriteDiagnostic>();
@@ -103,12 +165,20 @@ public sealed record DocumentWriteBody(
                         marker = value is null ? null : Text(value, key);
                         break;
                     case "_autofill":
-                        break;                        // accepted; only fill-empty rules exist here (D38)
+                        autofill = Flag(value, key);
+                        break;
+                    case "_strict":
+                        strict = Flag(value, key);
+                        break;
+                    case "_fillFromBasis":
+                        basis = Basis(value);
+                        break;
                     case "_monthlyUpsert":
                         throw WriteRejected.Bad("'_monthlyUpsert' is not supported by this host (D38)");
                     default:
-                        diagnostics.Add(new WriteDiagnostic("unknown_directive", WriteDiagnostic.Warn, key, "ignored"));
-                        break;
+                        // Write v2: a directive this host does not know is refused, never ignored — the cloud
+                        // asked for something this build cannot do.
+                        throw WriteRejected.Bad($"directive '{key}' is not supported by this Connector build");
                 }
                 continue;
             }
@@ -118,17 +188,44 @@ public sealed record DocumentWriteBody(
         }
 
         if (date is null) throw WriteRejected.Bad("'Date' is required (yyyy-MM-dd or yyyy-MM-ddTHH:mm:ss)");
-        if (string.IsNullOrEmpty(comment) || !comment.StartsWith(ownedPrefix, StringComparison.Ordinal))
-            throw WriteRejected.Bad($"'{CommentField}' must start with an AIBA marker ('{ownedPrefix}…'): the host only writes documents it can recognise as its own (D18)");
+        bool token = Markers.IsToken(marker);
+        if (string.IsNullOrEmpty(comment) ||
+            !(comment.StartsWith(ownedPrefix, StringComparison.Ordinal) || token && Markers.ContainsToken(comment, marker!)))
+            throw WriteRejected.Bad($"'{CommentField}' must start with an AIBA marker ('{ownedPrefix}…') or contain the body's marker token: the host only writes documents it can recognise as its own (D18)");
         if (!string.IsNullOrEmpty(marker))
         {
-            if (!Marker.IsMatch(marker))
-                throw WriteRejected.Bad($"'_idempotencyMarker' must look like AIBA_<KIND>_<id> (no spaces, no colon), got '{marker}'");
-            if (!comment.Contains(marker + ":", StringComparison.Ordinal))
-                throw WriteRejected.Bad($"'{CommentField}' must contain '{marker}:' — that is what a retry looks for");
+            if (token)
+            {
+                if (!Markers.ContainsToken(comment, marker!))
+                    throw WriteRejected.Bad($"'{CommentField}' must contain the marker '{marker}' as a whole word — that is what a retry looks for");
+            }
+            else
+            {
+                if (!Marker.IsMatch(marker))
+                    throw WriteRejected.Bad($"'_idempotencyMarker' must look like AIBA_<KIND>_<id> (no spaces, no colon), got '{marker}'");
+                if (!comment.Contains(marker + ":", StringComparison.Ordinal))
+                    throw WriteRejected.Bad($"'{CommentField}' must contain '{marker}:' — that is what a retry looks for");
+            }
         }
         return new DocumentWriteBody(date.Value, string.IsNullOrEmpty(number) ? null : number, comment,
-                                     string.IsNullOrEmpty(marker) ? null : marker, header, tabular, diagnostics);
+                                     string.IsNullOrEmpty(marker) ? null : marker, header, tabular, diagnostics)
+        {
+            Autofill = autofill, Strict = strict, FillFromBasis = basis
+        };
+    }
+
+    private static bool Flag(JsonNode? value, string key) =>
+        value is JsonValue v && v.TryGetValue(out bool b) ? b : throw WriteRejected.Bad($"'{key}' must be true or false");
+
+    private static FillBasis Basis(JsonNode? value)
+    {
+        if (value is not JsonObject o || o.Count != 2 ||
+            o["docType"] is not JsonValue dv || !dv.TryGetValue(out string? docType) ||
+            o["ref"] is not JsonValue rv || !rv.TryGetValue(out string? id) || !Guid.TryParse(id, out _))
+            throw WriteRejected.Bad("'_fillFromBasis' must be { \"docType\": \"<document>\", \"ref\": \"<GUID>\" }");
+        try { ReadService.ValidateIdentifier(docType, "_fillFromBasis.docType"); }
+        catch (ArgumentException e) { throw WriteRejected.Bad(e.Message); }
+        return new FillBasis(docType, id.ToLowerInvariant());
     }
 
     private static void AddSection(List<KeyValuePair<string, IReadOnlyList<JsonObject>>> tabular, string name, JsonNode? rows)

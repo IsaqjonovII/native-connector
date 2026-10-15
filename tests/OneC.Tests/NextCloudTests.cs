@@ -150,6 +150,29 @@ public class NextCloudTests : IDisposable
         Assert.Throws<ArgumentException>(() => t.Connection("3"));       // a base not linked here gets no runner
     }
 
+    /// <summary>Write v2 D5: the lease names what this Connector runs, its machine and build; a v2 step comes back with its write id.</summary>
+    [Fact]
+    public async Task AV2LeaseNamesTheConnectorAndAV2OutcomeIsAlwaysReported()
+    {
+        var api = new FakeSyncApi();
+        var http = new HttpClient(api) { BaseAddress = new Uri("https://dev-next.aiba.uz/") };
+        var t = new RustSyncTarget(http, new BearerCredential(_ => Task.FromResult("user-token")), "4");
+        var id = new RustSyncTarget.ConnectorIdentity(CommandRunner.Capabilities, "BUH-PC", "1.1.0");
+        var c = Assert.Single(await t.LeaseCommandsAsync(1, 300, default, id));
+        var lease = JsonNode.Parse(api.Bodies[^1])!;
+        Assert.Contains("write.v2", lease["capabilities"]!.AsArray().Select(x => (string?)x));
+        Assert.Equal("BUH-PC", (string?)lease["device"]!["machine"]);
+        Assert.Equal("w-4", c.WriteId);
+        Assert.Equal("1.2.0", t.MinConnectorVersion);
+        Assert.True((await t.ReportCommandAsync(c, "retry", null, new JsonObject { ["layer"] = "Busy", ["started"] = false }, default)).Ok);
+        var report = JsonNode.Parse(api.Bodies[^1])!;
+        Assert.Equal("retry", (string?)report["state"]);
+        Assert.Equal("lt", (string?)report["leaseToken"]);
+        // An old-style lease (no identity) sends neither field.
+        await t.LeaseCommandsAsync(1, 300, default);
+        Assert.Null(JsonNode.Parse(api.Bodies[^1])!["capabilities"]);
+    }
+
     /// <summary>aiba-next's auth rules, small: one user, rotating one-use refresh tokens, reuse = session ended.</summary>
     private sealed class FakeNext : HttpMessageHandler
     {

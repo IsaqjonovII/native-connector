@@ -338,25 +338,52 @@ public sealed class RustSyncTarget(HttpClient http, IRustCredential credential, 
 
     /// <param name="LeaseToken">Handed out with this lease only; the report must quote it (another caller, or this
     /// Connector after the lease ran out and was handed on, is refused <c>lease_not_held</c>).</param>
-    public sealed record LeasedCommand(string CommandId, string Kind, string Partition, JsonObject Payload, int Attempt, string LeaseToken);
+    /// <param name="WriteId">Set for a write v2 step (WRITE_V2_CONTRACT.md §3): every outcome of it is reported,
+    /// a retryable one too, so the module can tell a write that never started from one that may have landed.</param>
+    public sealed record LeasedCommand(string CommandId, string Kind, string Partition, JsonObject Payload, int Attempt, string LeaseToken,
+                                       string? WriteId = null);
 
-    /// <summary>The next commands of this connection, oldest first, leased to this Connector for <paramref name="leaseSeconds"/>.</summary>
-    public async Task<IReadOnlyList<LeasedCommand>> LeaseCommandsAsync(int max, int leaseSeconds, CancellationToken ct)
-    {
-        byte[] body = WriteBody(w => { w.WriteNumber("max", max); w.WriteNumber("leaseSeconds", leaseSeconds); });
-        var (r, json) = await SendAsync(HttpMethod.Post, $"{Base}/commands/lease", body, ct);
-        if (!r.Ok) throw new InvalidOperationException($"lease: {r.Outcome} {r.Message}");
-        return (json?["commands"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
-            .Select(c => new LeasedCommand((string)c["commandId"]!, (string)c["kind"]!, (string)c["partition"]!,
-                                           (JsonObject)c["payload"]!.DeepClone(), (int?)c["attempt"] ?? 1,
-                                           (string?)c["leaseToken"] ?? "")).ToList();
-    }
+    /// <summary>This Connector as a write v2 lease names it: what it runs, which machine, which build.</summary>
+    public sealed record ConnectorIdentity(IReadOnlyList<string> Capabilities, string Machine, string AppVersion);
 
-    public async Task<TargetResult> ReportCommandAsync(LeasedCommand c, bool succeeded, JsonNode? result, JsonNode? error, CancellationToken ct)
+    /// <summary>The lowest Connector version the module still serves (null = no floor), from the last lease answer.</summary>
+    public string? MinConnectorVersion { get; private set; }
+
+    /// <summary>The next commands of this connection, oldest first, leased to this Connector for <paramref name="leaseSeconds"/>.
+    /// Without <paramref name="identity"/> the module hands out no write v2 step (an old Connector's lease).</summary>
+    public async Task<IReadOnlyList<LeasedCommand>> LeaseCommandsAsync(int max, int leaseSeconds, CancellationToken ct, ConnectorIdentity? identity = null)
     {
         byte[] body = WriteBody(w =>
         {
-            w.WriteString("state", succeeded ? "succeeded" : "failed");
+            w.WriteNumber("max", max);
+            w.WriteNumber("leaseSeconds", leaseSeconds);
+            if (identity is null) return;
+            w.WriteStartArray("capabilities");
+            foreach (var c in identity.Capabilities) w.WriteStringValue(c);
+            w.WriteEndArray();
+            w.WriteStartObject("device");
+            w.WriteString("machine", identity.Machine);
+            w.WriteString("appVersion", identity.AppVersion);
+            w.WriteEndObject();
+        });
+        var (r, json) = await SendAsync(HttpMethod.Post, $"{Base}/commands/lease", body, ct);
+        if (!r.Ok) throw new InvalidOperationException($"lease: {r.Outcome} {r.Message}");
+        MinConnectorVersion = (string?)json?["minConnectorVersion"];
+        return (json?["commands"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+            .Select(c => new LeasedCommand((string)c["commandId"]!, (string)c["kind"]!, (string)c["partition"]!,
+                                           (JsonObject)c["payload"]!.DeepClone(), (int?)c["attempt"] ?? 1,
+                                           (string?)c["leaseToken"] ?? "", (string?)c["writeId"])).ToList();
+    }
+
+    public Task<TargetResult> ReportCommandAsync(LeasedCommand c, bool succeeded, JsonNode? result, JsonNode? error, CancellationToken ct) =>
+        ReportCommandAsync(c, succeeded ? "succeeded" : "failed", result, error, ct);
+
+    /// <param name="state"><c>succeeded</c> | <c>failed</c> | <c>retry</c> (write v2 steps only: "try again later").</param>
+    public async Task<TargetResult> ReportCommandAsync(LeasedCommand c, string state, JsonNode? result, JsonNode? error, CancellationToken ct)
+    {
+        byte[] body = WriteBody(w =>
+        {
+            w.WriteString("state", state);
             w.WriteString("leaseToken", c.LeaseToken);
             w.WritePropertyName("result");
             if (result is null) w.WriteNullValue(); else result.WriteTo(w);

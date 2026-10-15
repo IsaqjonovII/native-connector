@@ -32,9 +32,8 @@ public sealed class WriteGates
         // One gate per (registered base, kind): bounded by configuration, not by traffic.
         var gate = _gates.GetOrAdd((b.Name.ToLowerInvariant(), k), _ => new SemaphoreSlim(Limit(b, k)));
         if (!gate.Wait(timeout, ct))
-            throw OneCException.Host(
-                $"{k} gate for '{b.Name}' stayed full for {timeout.TotalSeconds:F0}s (limit {Limit(b, k)})",
-                new ErrorContext(b.Name, null), k.ToString());
+            // Nothing has started: a busy answer the caller may repeat (layer Busy), not a refusal.
+            throw WriteRejected.GateFull($"{k} gate for '{b.Name}' stayed full for {timeout.TotalSeconds:F0}s (limit {Limit(b, k)})");
         try { return work(); }
         finally { gate.Release(); }
     }

@@ -229,10 +229,10 @@ public sealed class WriteService
         return obj;
     }
 
-    /// <summary>Its Комментарий starts with the host's AIBA prefix.</summary>
+    /// <summary>Its Комментарий starts with the host's AIBA prefix or carries a write v2 marker token (<see cref="Markers"/>).</summary>
     internal bool IsOwned(SessionContext ctx, object obj) =>
-        (Dispatch.HasMember(obj, "Комментарий") ? Dispatch.GetString(obj, "Комментарий", ctx.Error) ?? "" : "")
-            .StartsWith(CommentPrefix, StringComparison.Ordinal);
+        Markers.IsOwnedComment(Dispatch.HasMember(obj, "Комментарий") ? Dispatch.GetString(obj, "Комментарий", ctx.Error) ?? "" : "",
+                               CommentPrefix);
 
     /// <summary>Loads a document object by exact type and GUID, whoever created it (D53: post, unpost, typed update).</summary>
     internal object LoadByRef(SessionContext ctx, ComScope scope, string docType, string refGuid, string op)

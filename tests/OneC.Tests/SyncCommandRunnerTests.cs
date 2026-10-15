@@ -49,4 +49,100 @@ public sealed class SyncCommandRunnerTests
         Assert.False(CommandRunner.Retryable(IpcError.Of(Layers.Host, "not AIBA's", kind: ErrorKinds.Forbidden)));
         Assert.False(CommandRunner.Retryable(IpcError.Of(Layers.Runtime, "1C refused the posting")));
     }
+
+    /// <summary>Write v2 D6: the generic reads become existing host reads, with the host's argument names.</summary>
+    [Theory]
+    [InlineData("document.get", Ops.Document, "document,id")]
+    [InlineData("document.findByMarker", Ops.FindMarker, "docType,marker")]
+    [InlineData("catalog.get", Ops.Catalog, "catalog,id")]
+    [InlineData("catalog.list", Ops.Catalog, "after,catalog,limit")]
+    [InlineData("chart", Ops.Chart, "chart")]
+    [InlineData("tables", Ops.Tables, "")]
+    [InlineData("test", Ops.Test, "")]
+    public void TheGenericReadsMapToHostReads(string kind, string op, string keys)
+    {
+        var p = new JsonObject { ["docType"] = "D", ["catalog"] = "C", ["ref"] = "r", ["marker"] = "AIBA_BANK_7KQ2M3ABCD", ["name"] = "Хозрасчетный",
+                                 ["limit"] = 10, ["after"] = "a", ["body"] = new JsonObject() };
+        var m = CommandRunner.Map(kind, p);
+        Assert.NotNull(m);
+        Assert.Equal(op, m.Value.Op);
+        Assert.Equal(keys.Split(',', StringSplitOptions.RemoveEmptyEntries).Order(), m.Value.Args.Select(kv => kv.Key).Order());
+    }
+
+    [Fact]
+    public void AV2ErrorSaysWhenTheWriteCertainlyDidNotStart()
+    {
+        Assert.False((bool?)CommandRunner.V2Error(IpcError.Of(Layers.Busy, "gate full"))!["started"]);
+        // A timeout, a broken pipe, a dead host may have left the request inside 1C.
+        Assert.True((bool?)CommandRunner.V2Error(IpcError.Of(Layers.Timeout, "deadline"))!["started"]);
+        Assert.True((bool?)CommandRunner.V2Error(IpcError.Of(Layers.Transport, "pipe"))!["started"]);
+        Assert.True((bool?)CommandRunner.V2Error(IpcError.Of(Layers.Host, "died") with { HostFatal = true })!["started"]);
+        Assert.Null(CommandRunner.V2Error(IpcError.Of(Layers.Validation, "bad body"))!["started"]);     // a refusal: not a retry
+        Assert.Equal("Transport", (string?)CommandRunner.V2Error(IpcError.Of(Layers.Transport, "pipe"))!["layer"]);
+    }
+
+    [Fact]
+    public void AMetadataRefreshReconcilesOnlyWhatItRead()
+    {
+        var snap = JsonNode.Parse("""
+            { "documents": [ { "name": "ПлатежноеПоручениеИсходящее" } ],
+              "enums": [ { "enumName": "ВидыОперацийППИсходящее", "name": "Оплата" } ],
+              "missing": [ "document:ОтчетОРозничныхПродажах", "enum:СтавкиНДС" ] }
+            """)!.AsObject();
+        var read = CommandRunner.ReadNamespaces(snap, new[] { "Хозрасчетный" });
+        Assert.True(CommandRunner.InReadScope("manifest", read));
+        Assert.True(CommandRunner.InReadScope("schema:ПлатежноеПоручениеИсходящее", read));
+        Assert.True(CommandRunner.InReadScope("schema:ОтчетОРозничныхПродажах", read));         // asked for and gone from the base
+        Assert.True(CommandRunner.InReadScope("enum:ВидыОперацийППИсходящее.Старое", read));
+        Assert.True(CommandRunner.InReadScope("enum:СтавкиНДС.НДС12", read));
+        Assert.True(CommandRunner.InReadScope("chart:Хозрасчетный:5110", read));
+        Assert.False(CommandRunner.InReadScope("schema:РеализацияТоваровУслуг", read));        // not read this time: kept
+        Assert.False(CommandRunner.InReadScope("enum:ВидыОперацийППИсходящееX.A", read));
+        Assert.False(CommandRunner.InReadScope("chart:Налоговый:1", read));
+        Assert.False(CommandRunner.InReadScope("5bb83281-5dff-11f0-bc58-00155de37007", read));  // the old Connector's rows
+    }
+
+    [Theory]
+    [InlineData("1.0.0", "1.1.0", true)]
+    [InlineData("1.1.0", "1.1.0", false)]
+    [InlineData("1.2.0-rc1", "1.1.0", false)]
+    [InlineData("0.0.0", "", false)]
+    public void AnOlderBuildIsToldToUpdate(string have, string min, bool older) => Assert.Equal(older, CommandRunner.Older(have, min));
+
+    [Fact]
+    public void TheCapabilitiesAreTheContractsAndOnlyThose()
+        => Assert.Equal(new[] { "body.autofill", "body.fillFromBasis", "body.strict", "metadata.refresh", "read.v1", "write.v2" }, CommandRunner.Capabilities.Order());
+
+    [Fact]
+    public void MetadataRowsHaveStableKeysAndTheReadersShapes()
+    {
+        var snap = JsonNode.Parse("""
+            { "configurationVersion": "3.0.1", "configuration": "БухгалтерияДляУзбекистана",
+              "documents": [ { "name": "ПлатежноеПоручениеИсходящее", "synonym": "ПП", "attributes": [ { "name": "ВидОперации", "dataType": "EnumRef.ВидыОперацийППИсходящее" } ],
+                               "tabularSections": [ { "name": "Расшифровка", "columns": [ { "name": "Сумма", "dataType": "Number" } ] } ] } ],
+              "enums": [ { "enumName": "ВидыОперацийППИсходящее", "name": "ОплатаПоставщику", "synonym": "Оплата", "order": 0 } ], "missing": [] }
+            """)!.AsObject();
+        var chart = new[] { new JsonObject { ["Код"] = "5110", ["chart"] = "Хозрасчетный" }, new JsonObject { ["Код"] = "5110", ["chart"] = "Хозрасчетный" } };
+        var t = CommandRunner.MetadataRows(snap, chart, new DateTimeOffset(2026, 10, 14, 0, 0, 0, TimeSpan.Zero), "bilim").ToDictionary(x => x.Table, x => x.Rows);
+        Assert.Equal("manifest", Assert.Single(t["Meta1C_Write_Manifest"]).Key);
+        Assert.Equal("3.0.1", (string?)t["Meta1C_Write_Manifest"][0].Value["configurationVersion"]);
+        var schema = Assert.Single(t["Meta1C_Write_Schema"]);
+        Assert.Equal("schema:ПлатежноеПоручениеИсходящее", schema.Key);
+        Assert.Equal("ПлатежноеПоручениеИсходящее", (string?)schema.Value["documentName"]);
+        Assert.Equal("EnumRef.ВидыОперацийППИсходящее", (string?)schema.Value["schema"]!["attributes"]![0]!["dataType"]);
+        Assert.Equal("Сумма", (string?)schema.Value["schema"]!["tabularSections"]![0]!["columns"]![0]!["name"]);
+        Assert.Equal("enum:ВидыОперацийППИсходящее.ОплатаПоставщику", Assert.Single(t["Meta1C_Write_Enum"]).Key);
+        Assert.Equal("chart:Хозрасчетный:5110", Assert.Single(t["Meta1C_Write_Chart"]).Key);      // a code seen twice is one row
+    }
+
+    [Fact]
+    public void OnlyListedAibaHostsAreSyncedWith()
+    {
+        var hosts = NextBackend.AllowedHosts(new[] { " NEXT.aiba.uz ", "" });
+        Assert.Equal(new[] { "dev-next.aiba.uz", "next.aiba.uz" }, hosts);
+        Assert.True(NextBackend.Allowed(new Uri("https://dev-next.aiba.uz/"), NextBackend.AllowedHosts(null)));
+        Assert.False(NextBackend.Allowed(new Uri("https://next.aiba.uz/"), NextBackend.AllowedHosts(null)));     // production needs the config
+        Assert.False(NextBackend.Allowed(new Uri("http://dev-next.aiba.uz/"), hosts));                          // never plain http
+        Assert.False(NextBackend.Allowed(new Uri("https://evil.example/"), hosts));
+    }
 }

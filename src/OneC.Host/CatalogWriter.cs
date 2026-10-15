@@ -46,11 +46,15 @@ public sealed class CatalogWriter(WriteService writes)
     {
         ReadService.ValidateIdentifier(catalog, nameof(catalog));
         string comment = (body[CommentField] as JsonValue)?.TryGetValue(out string? cs) == true ? cs! : "";
-        if (!comment.StartsWith(writes.CommentPrefix, StringComparison.Ordinal))
-            throw WriteRejected.Bad($"'{CommentField}' must start with the AIBA marker ('{writes.CommentPrefix}…')");
         string? marker = (body["_idempotencyMarker"] as JsonValue)?.TryGetValue(out string? ms) == true ? ms : null;
-        if (marker is not null && !comment.StartsWith(marker + ":", StringComparison.Ordinal))
-            throw WriteRejected.Bad($"'{CommentField}' must start with '{marker}:' (the idempotency marker)");
+        // Write v2 (contract §1): a module token anywhere in the comment, as a whole word; otherwise the
+        // first-generation rule — the comment starts with "<marker>:".
+        bool token = Markers.IsToken(marker);
+        if (!(comment.StartsWith(writes.CommentPrefix, StringComparison.Ordinal) || token && Markers.ContainsToken(comment, marker!)))
+            throw WriteRejected.Bad($"'{CommentField}' must start with the AIBA marker ('{writes.CommentPrefix}…') or contain the marker token");
+        if (marker is not null && (token ? !Markers.ContainsToken(comment, marker) : !comment.StartsWith(marker + ":", StringComparison.Ordinal)))
+            throw WriteRejected.Bad(token ? $"'{CommentField}' must contain '{marker}' as a whole word (the idempotency marker)"
+                                          : $"'{CommentField}' must start with '{marker}:' (the idempotency marker)");
         if (body.Select(kv => kv.Key).FirstOrDefault(k => k.StartsWith('_') && k != "_idempotencyMarker") is { } directive)
             throw WriteRejected.Bad($"directive '{directive}' is not accepted");
 
@@ -157,8 +161,8 @@ public sealed class CatalogWriter(WriteService writes)
     {
         if (set[CommentField] is not JsonNode n) return;
         bool owned = Dispatch.HasMember(obj, CommentField) &&
-                     (Dispatch.GetString(obj, CommentField, ctx.Error) ?? "").StartsWith(writes.CommentPrefix, StringComparison.Ordinal);
-        bool marked = n is JsonValue v && v.TryGetValue(out string? c) && c.StartsWith(writes.CommentPrefix, StringComparison.Ordinal);
+                     Markers.IsOwnedComment(Dispatch.GetString(obj, CommentField, ctx.Error) ?? "", writes.CommentPrefix);
+        bool marked = n is JsonValue v && v.TryGetValue(out string? c) && Markers.IsOwnedComment(c, writes.CommentPrefix);
         if (owned && !marked) throw WriteRejected.Bad($"'{CommentField}' must keep its AIBA marker ('{writes.CommentPrefix}…')");
         if (!owned && marked) throw WriteRejected.Bad($"'{CommentField}' of {what} must not take an AIBA marker: the item was not created by AIBA");
     }
@@ -188,7 +192,7 @@ public sealed class CatalogWriter(WriteService writes)
             throw OneCException.Host($"Справочник.{catalog} {id} not found", ctx.Error, "CatalogUpdate", catalog);
         scope.Add(obj, "item");
         string comment = Dispatch.HasMember(obj, CommentField) ? Dispatch.GetString(obj, CommentField, ctx.Error) ?? "" : "";
-        if (!comment.StartsWith(writes.CommentPrefix, StringComparison.Ordinal))
+        if (!Markers.IsOwnedComment(comment, writes.CommentPrefix))
             throw OneCException.Host($"refused: Справочник.{catalog} {id} was not created by AIBA (comment does not start with '{writes.CommentPrefix}')",
                                      ctx.Error, "CatalogUpdate", catalog);
         return obj;
@@ -196,15 +200,17 @@ public sealed class CatalogWriter(WriteService writes)
 
     private static object? FindByMarker(SessionContext ctx, ComScope scope, string catalog, string marker)
     {
+        bool token = Markers.IsToken(marker);
         var q = QueryKit.NewQuery(ctx, scope,
-            $"ВЫБРАТЬ ПЕРВЫЕ 5 Т.Ссылка КАК r, Т.{CommentField} КАК c ИЗ Справочник.{catalog} КАК Т " +
+            $"ВЫБРАТЬ ПЕРВЫЕ {(token ? 50 : 5)} Т.Ссылка КАК r, Т.{CommentField} КАК c ИЗ Справочник.{catalog} КАК Т " +
             $"ГДЕ НЕ Т.ПометкаУдаления И Т.{CommentField} ПОДОБНО &m СПЕЦСИМВОЛ \"~\"");
-        QueryKit.SetParameter(ctx, q, "m", WriteService.EscapeLike(marker + ":") + "%");
+        QueryKit.SetParameter(ctx, q, "m", token ? "%" + WriteService.EscapeLike(marker) + "%" : WriteService.EscapeLike(marker + ":") + "%");
         var cur = QueryKit.Execute(ctx, scope, q);
         while (cur.CallBool("Следующий", ctx.Error))
         {
-            // ПОДОБНО ignores case: the comment must start with the marker exactly.
-            if (!(cur.Get("c", ctx.Error) as string ?? "").StartsWith(marker + ":", StringComparison.Ordinal)) continue;
+            // ПОДОБНО ignores case: the comment must carry the marker exactly.
+            string c = cur.Get("c", ctx.Error) as string ?? "";
+            if (token ? !Markers.ContainsToken(c, marker) : !c.StartsWith(marker + ":", StringComparison.Ordinal)) continue;
             var r = scope.Track(cur.Get("r", ctx.Error), "Ссылка");
             return scope.Track(Dispatch.Call(r, "ПолучитьОбъект", ctx.Error), "item");
         }

@@ -102,11 +102,15 @@ public sealed class DocumentWriter
 
         var resolver = new RefResolver(ctx, scope, diagnostics);
         var header = new Dictionary<string, object?>(StringComparer.Ordinal);
+        // _strict (write v2): what the document does not have is an error — the module built the body
+        // from this base's metadata, so a missing field means the metadata it used is wrong.
+        string unknown = body.Strict ? WriteDiagnostic.Error : WriteDiagnostic.Warn;
+        string ignored = body.Strict ? "refused (_strict)" : "ignored";
         foreach (var (field, value) in body.Header.OrderBy(h => Order(h.Key)))
         {
             if (schema.Attribute(field) is not { } type)
             {
-                diagnostics.Add(new WriteDiagnostic("unknown_attribute", WriteDiagnostic.Warn, field, $"{name} has no attribute '{field}'; ignored"));
+                diagnostics.Add(new WriteDiagnostic("unknown_attribute", unknown, field, $"{name} has no attribute '{field}'; {ignored}"));
                 continue;
             }
             header[field] = Convert(field, type, value, OwnerHint(field, null, header), resolver, diagnostics);
@@ -117,7 +121,7 @@ public sealed class DocumentWriter
         {
             if (!schema.Tabular.TryGetValue(section, out var ts))
             {
-                diagnostics.Add(new WriteDiagnostic("unknown_tabular_section", WriteDiagnostic.Warn, section, $"{name} has no tabular section '{section}'; ignored"));
+                diagnostics.Add(new WriteDiagnostic("unknown_tabular_section", unknown, section, $"{name} has no tabular section '{section}'; {ignored}"));
                 continue;
             }
             var converted = new List<Dictionary<string, object?>>(rows.Count);
@@ -130,7 +134,7 @@ public sealed class DocumentWriter
                     string where = $"{section}[{i}].{column}";
                     if (!ts.Columns.TryGetValue(column, out var type))
                     {
-                        diagnostics.Add(new WriteDiagnostic("unknown_tabular_column", WriteDiagnostic.Warn, where, $"no column '{column}'; ignored"));
+                        diagnostics.Add(new WriteDiagnostic("unknown_tabular_column", unknown, where, $"no column '{column}'; {ignored}"));
                         continue;
                     }
                     row[column] = Convert(where, type, value, OwnerHint(column, row, header), resolver, diagnostics);
@@ -140,11 +144,21 @@ public sealed class DocumentWriter
             sections.Add((section, converted));
         }
 
-        FillEmpty(name, schema, header, sections, resolver, diagnostics);
+        // _autofill:false (write v2): the module decided every field; the host guesses none. After
+        // Заполнить(Основание) the configuration filled the rest, so no host guess may overwrite it either.
+        if (body.Autofill && body.FillFromBasis is null) FillEmpty(name, schema, header, sections, resolver, diagnostics);
+        else diagnostics.Add(new WriteDiagnostic("autofill_off", WriteDiagnostic.Info, null,
+                                                 body.FillFromBasis is null ? "_autofill:false — no field filled by the host" : "filled from the basis — no host guess"));
 
         Reject(diagnostics, "could not be used");
 
         var obj = scope.Track(Dispatch.Call(QueryKit.Manager(ctx, scope, "Документы", name), "СоздатьДокумент", ctx.Error), "new " + name);
+        if (body.FillFromBasis is { } basis)
+        {
+            // The date first: fill handlers read it (VAT rate, accounting policy of the period).
+            Dispatch.Set(obj, "Дата", body.Date, ctx.Error);
+            FillFrom(ctx, scope, obj, name, basis, diagnostics);
+        }
         Dispatch.Set(obj, "Дата", body.Date, ctx.Error);
         if (body.Number is { } number) Dispatch.Set(obj, "Номер", number, ctx.Error);
         Dispatch.Set(obj, DocumentWriteBody.CommentField, body.Comment, ctx.Error);
@@ -152,6 +166,8 @@ public sealed class DocumentWriter
         foreach (var (section, rows) in sections)
         {
             var table = scope.Track(Dispatch.Get(obj, section, ctx.Error), section);
+            // After Заполнить(Основание) a section the payload gives replaces what 1C filled — never both.
+            if (body.FillFromBasis is not null) Dispatch.Call(table, "Очистить", ctx.Error);
             for (int i = 0; i < rows.Count; i++)
             {
                 using var rs = new ComScope();
@@ -172,6 +188,25 @@ public sealed class DocumentWriter
         return new DocumentCreated(name, requestedName, id, written, System.Convert.ToDateTime(Dispatch.Get(obj, "Дата", ctx.Error)),
                                    Dispatch.GetBool(obj, "Проведен", ctx.Error), Created: true, Idempotent: false,
                                    diagnostics, ctx.SessionId);
+    }
+
+    /// <summary>
+    /// <c>_fillFromBasis</c> (write v2): the configuration's own <c>Заполнить(Основание)</c> on the new
+    /// object before the payload's fields — how a счёт-фактура takes its rows, sums and VAT from the sale
+    /// or receipt it belongs to (the old adapter did this for every СФ). The basis must exist; a basis
+    /// the configuration cannot fill from is a refusal with 1C's own message, nothing written.
+    /// </summary>
+    private void FillFrom(SessionContext ctx, ComScope scope, object obj, string name, FillBasis basis, List<WriteDiagnostic> diagnostics)
+    {
+        var basisObj = _writes.LoadByRef(ctx, scope, basis.DocType, basis.Ref, "FillFromBasis");
+        var basisRef = scope.Track(Dispatch.Get(basisObj, "Ссылка", ctx.Error), "basis Ссылка");
+        try { Dispatch.Call(obj, "Заполнить", ctx.Error, basisRef); }
+        catch (OneCException e) when (e.Layer == OneCLayer.Runtime)
+        {
+            throw new WriteRejected($"{name} could not be filled from {basis.DocType} {basis.Ref}: {e.Message}", unprocessable: true,
+                                    new[] { new WriteDiagnostic("fill_from_basis_failed", WriteDiagnostic.Error, "_fillFromBasis", e.Message) });
+        }
+        diagnostics.Add(new WriteDiagnostic("filled_from_basis", WriteDiagnostic.Info, "_fillFromBasis", $"{basis.DocType} {basis.Ref}"));
     }
 
     // ---------------- update ----------------
@@ -213,7 +248,7 @@ public sealed class DocumentWriter
             using var scope = new ComScope();
             var obj = _writes.LoadByRef(ctx, scope, docType, id, "Update");
             bool owned = _writes.IsOwned(ctx, obj);
-            bool marked = newComment?.StartsWith(_writes.CommentPrefix, StringComparison.Ordinal) == true;
+            bool marked = Markers.IsOwnedComment(newComment, _writes.CommentPrefix);
             if (owned && newComment is not null && !marked)
                 throw WriteRejected.Bad($"'{DocumentWriteBody.CommentField}' must keep its AIBA marker ('{_writes.CommentPrefix}…')");
             if (!owned && marked)
@@ -272,6 +307,23 @@ public sealed class DocumentWriter
     // ---------------- idempotency ----------------
 
     /// <summary>
+    /// Write v2 read (<c>document.findByMarker</c>): the active document carrying <paramref name="marker"/>,
+    /// or null. Inside the write gate, so it never races a create of the same marker on this host.
+    /// </summary>
+    public DocumentCreated? FindMarker(string baseName, string docType, string marker, CancellationToken ct = default)
+    {
+        ReadService.ValidateIdentifier(docType, nameof(docType));
+        if (!marker.StartsWith("AIBA_", StringComparison.Ordinal) || marker.Any(c => char.IsWhiteSpace(c) || c == ':'))
+            throw WriteRejected.Bad($"'{marker}' is not an AIBA marker");
+        return _writes.RunGated(baseName, WriteKind.Create, ct, ctx =>
+        {
+            using var scope = new ComScope();
+            string name = DocumentSchemas.ResolveBankAlias(ctx, docType);
+            return FindByMarker(ctx, scope, name, marker, new List<WriteDiagnostic>());
+        });
+    }
+
+    /// <summary>
     /// The newest ACTIVE document whose Комментарий carries <c>&lt;marker&gt;:</c> (the old
     /// НайтиДокументПоМаркеру, main.os:12374, minus its blind spot for deletion-marked ones).
     /// Returned as found: a draft stays a draft — posting it is the caller's call, as before.
@@ -279,11 +331,15 @@ public sealed class DocumentWriter
     private static DocumentCreated? FindByMarker(SessionContext ctx, ComScope scope, string name, string marker,
                                                  List<WriteDiagnostic> diagnostics)
     {
+        // A v2 token is a whole word anywhere in the comment; the first-generation marker is followed by ':'.
+        bool token = Markers.IsToken(marker);
+        // A token's LIKE also matches its own step tokens (…S1 … S9) of the same type: room for all of them,
+        // so the document itself is never pushed out of the window (QA 2026-10-14).
         var q = QueryKit.NewQuery(ctx, scope,
-            $"ВЫБРАТЬ ПЕРВЫЕ 5 Т.Ссылка КАК r, Т.Номер КАК n, Т.Дата КАК d, Т.Проведен КАК p, Т.Комментарий КАК c " +
+            $"ВЫБРАТЬ ПЕРВЫЕ {(token ? 50 : 5)} Т.Ссылка КАК r, Т.Номер КАК n, Т.Дата КАК d, Т.Проведен КАК p, Т.Комментарий КАК c " +
             $"ИЗ Документ.{name} КАК Т ГДЕ НЕ Т.ПометкаУдаления И Т.Комментарий ПОДОБНО &m СПЕЦСИМВОЛ \"~\" " +
             "УПОРЯДОЧИТЬ ПО Т.Дата УБЫВ");
-        QueryKit.SetParameter(ctx, q, "m", "%" + WriteService.EscapeLike(marker + ":") + "%");
+        QueryKit.SetParameter(ctx, q, "m", "%" + WriteService.EscapeLike(token ? marker : marker + ":") + "%");
         var cur = QueryKit.Execute(ctx, scope, q);
         DocumentCreated? found = null;
         int matches = 0;
@@ -291,8 +347,15 @@ public sealed class DocumentWriter
         {
             // ПОДОБНО is case-insensitive; the marker must also start the token (not "XAIBA_…").
             string comment = cur.Get("c", ctx.Error) as string ?? "";
-            int at = comment.IndexOf(marker + ":", StringComparison.Ordinal);
-            if (at < 0 || (at > 0 && (char.IsLetterOrDigit(comment[at - 1]) || comment[at - 1] == '_'))) continue;
+            if (token)
+            {
+                if (!Markers.ContainsToken(comment, marker)) continue;
+            }
+            else
+            {
+                int at = comment.IndexOf(marker + ":", StringComparison.Ordinal);
+                if (at < 0 || (at > 0 && (char.IsLetterOrDigit(comment[at - 1]) || comment[at - 1] == '_'))) continue;
+            }
             if (++matches > 1) continue;
             using var rs = new ComScope();
             var r = rs.Track(cur.Get("r", ctx.Error), "Ссылка");

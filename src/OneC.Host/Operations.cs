@@ -156,6 +156,15 @@ public sealed class Operations
                 ? IpcJson.ToNode(new { id = _writes.MarkForDeletion(Base(r), Str(a, "docType"), Str(a, "ref"), true, ct).Ref, marked = true })
                 : IpcJson.ToNode(new { id = _writes.Delete(Base(r), Str(a, "docType"), Str(a, "ref"), ct).Ref, deleted = true }),
             Ops.FindOwned => IpcJson.ToNode(new { refs = _writes.FindOwned(Base(r), Str(a, "docType"), Str(a, "prefix"), ct) }),
+            Ops.FindMarker => _documentWriter.FindMarker(Base(r), Str(a, "docType"), Str(a, "marker"), ct) is { } f
+                ? IpcJson.ToNode(new
+                {
+                    found = true, id = f.Id, number = f.Number, posted = f.Posted, document = f.Document,
+                    date = f.Date.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
+                    fillDiagnostics = f.Diagnostics.Count == 0 ? null : f.Diagnostics
+                })
+                : IpcJson.ToNode(new { found = false }),
+            Ops.WriteMetadata => IpcJson.ToNode(_m.Use(Base(r), ctx => WriteMetadata.Read(ctx, Names(a, "docTypes"), Names(a, "enums")), ct)),
             Ops.CatalogCreate => Catalog(_catalogWriter.Create(Base(r), Str(a, "catalog"),
                 a["body"] as JsonObject ?? throw new ArgumentException("'body' must be the item as a JSON object"), ct)),
             Ops.CatalogUpdate => Catalog(_catalogWriter.CompareAndSet(Base(r), Str(a, "catalog"), Str(a, "ref"),
@@ -448,6 +457,10 @@ public sealed class Operations
 
     private static DateTime? OptDate(JsonObject a, string k) =>
         a[k] is JsonNode n ? DateTime.Parse(n.GetValue<string>(), null, System.Globalization.DateTimeStyles.RoundtripKind) : null;
+
+    /// <summary>An optional array of metadata names.</summary>
+    private static IReadOnlyList<string>? Names(JsonObject a, string k) =>
+        a[k] is JsonArray arr ? arr.Select(n => n?.GetValue<string>() ?? throw new ArgumentException($"'{k}' holds a null")).ToList() : null;
 
     /// <summary>JSON scalars → CLR scalars. Strings that are ISO dates stay strings.</summary>
     private static Dictionary<string, object?> Scalars(JsonObject o, string what)

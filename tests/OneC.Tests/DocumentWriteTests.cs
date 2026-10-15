@@ -72,13 +72,69 @@ public class DocumentWriteBodyTests
     public void TheKnownConfigurationBlockerIsRecognised(string text, bool known)
         => Assert.Equal(known, DocumentWriter.KnownBlocker(text)?.Code == "posting_blocked_by_configuration");
 
-    [Fact]
-    public void UnknownDirectivesAreReportedNotApplied()
+    /// <summary>Write v2 D4: a directive this build does not know is refused, never dropped in silence (it was a warning).</summary>
+    [Theory]
+    [InlineData("""{ "Date": "2026-09-24", "Комментарий": "AIBA_X_1: x", "_whatever": 1 }""", "'_whatever' is not supported")]
+    [InlineData("""{ "Date": "2026-09-24", "Комментарий": "AIBA_X_1: x", "_autofill": "off" }""", "'_autofill' must be true or false")]
+    [InlineData("""{ "Date": "2026-09-24", "Комментарий": "AIBA_X_1: x", "_strict": 1 }""", "'_strict' must be true or false")]
+    [InlineData("""{ "Date": "2026-09-24", "Комментарий": "AIBA_X_1: x", "_fillFromBasis": { "docType": "Р", "ref": "x" } }""", "_fillFromBasis")]
+    [InlineData("""{ "Date": "2026-09-24", "Комментарий": "AIBA_X_1: x", "_fillFromBasis": { "docType": "Р; Удалить()", "ref": "5bb83281-5dff-11f0-bc58-00155de37007" } }""", "docType")]
+    [InlineData("""{ "Date": "2026-09-24", "Комментарий": "AIBA_X_1: x", "_postCreateMethod": "Удалить" }""", "not supported")]
+    public void UnknownOrMalformedDirectivesAreRefused(string json, string message)
     {
-        var b = Parse("""{ "Date": "2026-09-24", "Комментарий": "AIBA_X_1: x", "_autofill": "off", "_whatever": 1 }""");
-        Assert.Empty(b.Header);
-        var d = Assert.Single(b.Diagnostics);
-        Assert.Equal(("unknown_directive", "_whatever"), (d.Code, d.Field));
+        var e = Assert.Throws<WriteRejected>(() => Parse(json));
+        Assert.Contains(message, e.Message);
+    }
+
+    [Fact]
+    public void TheV2DirectivesAreRead()
+    {
+        var b = Parse("""
+            { "Date": "2026-10-14", "Комментарий": "To'lov №45 AIBA_BANK_7KQ2M3ABCD", "_idempotencyMarker": "AIBA_BANK_7KQ2M3ABCD",
+              "_autofill": false, "_strict": true,
+              "_fillFromBasis": { "docType": "РеализацияТоваровУслуг", "ref": "5BB83281-5DFF-11F0-BC58-00155DE37007" } }
+            """);
+        Assert.False(b.Autofill);
+        Assert.True(b.Strict);
+        Assert.Equal(new FillBasis("РеализацияТоваровУслуг", "5bb83281-5dff-11f0-bc58-00155de37007"), b.FillFromBasis);
+        Assert.Equal("AIBA_BANK_7KQ2M3ABCD", b.IdempotencyMarker);
+        var plain = Parse("""{ "Date": "2026-10-14", "Комментарий": "AIBA_X_1: x" }""");
+        Assert.True(plain.Autofill);
+        Assert.False(plain.Strict);
+        Assert.Null(plain.FillFromBasis);
+    }
+
+    /// <summary>Write v2 D1: the module's token may sit anywhere in the comment, as a whole word.</summary>
+    [Theory]
+    [InlineData("To'lov №45 AIBA_BANK_7KQ2M3ABCD", true)]
+    [InlineData("AIBA_BANK_7KQ2M3ABCD: To'lov", true)]
+    [InlineData("Sotuv [AIBA_SOTUV] AIBA_BANK_7KQ2M3ABCD", true)]
+    [InlineData("To'lov AIBA_BANK_7KQ2M3ABCDX", false)]
+    [InlineData("To'lov XAIBA_BANK_7KQ2M3ABCD", false)]
+    [InlineData("To'lov", false)]
+    public void ATokenMarkerMustBeAWholeWordOfTheComment(string comment, bool ok)
+    {
+        string json = new JsonObject { ["Date"] = "2026-10-14", ["Комментарий"] = comment, ["_idempotencyMarker"] = "AIBA_BANK_7KQ2M3ABCD" }.ToJsonString();
+        if (ok) Assert.Equal("AIBA_BANK_7KQ2M3ABCD", Parse(json).IdempotencyMarker);
+        else Assert.Throws<WriteRejected>(() => Parse(json));
+    }
+
+    [Fact]
+    public void OwnershipIsThePrefixOrAToken()
+    {
+        Assert.True(Markers.IsOwnedComment("AIBA_X_1: x", Prefix));
+        Assert.True(Markers.IsOwnedComment("To'lov AIBA_BANK_7KQ2M3ABCD", Prefix));
+        Assert.True(Markers.IsOwnedComment("Sotuv [AIBA_SOTUV] AIBA_SOTUV_ABCDEFGHIJS2", Prefix));
+        Assert.False(Markers.IsOwnedComment("accountant's own", Prefix));
+        Assert.False(Markers.IsOwnedComment("note AIBA_BANK_short", Prefix));             // not a token shape
+        Assert.False(Markers.IsOwnedComment("Сторно AIBA_BANK_123456: x", Prefix));        // an old-style id, not the module's shape
+        Assert.False(Markers.IsOwnedComment("x AIBA_BANK_ABCDEFGH19", Prefix));            // 1, 9 are not base32
+        Assert.False(Markers.IsOwnedComment("xAIBA_BANK_7KQ2M3ABCD", Prefix));
+        Assert.False(Markers.IsOwnedComment(null, Prefix));
+        Assert.True(Markers.IsToken("AIBA_BANK_7KQ2M3ABCDS1"));
+        Assert.False(Markers.IsToken("AIBA_BANK_7KQ2M3ABCDS10"));
+        Assert.False(Markers.IsToken("AIBA_X_1"));
+        Assert.True(Markers.ContainsToken("a AIBA_BANK_7KQ2M3ABCD1 AIBA_BANK_7KQ2M3ABCD", "AIBA_BANK_7KQ2M3ABCD"));
     }
 }
 

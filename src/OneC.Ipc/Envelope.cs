@@ -42,6 +42,10 @@ public static class Ops
     /// <summary>Owned item delete — local edge only (test cleanup), never a cloud command.</summary>
     public const string CatalogDelete = "catalogDelete";
     public const string FindOwned = "findOwned";
+    /// <summary>Write v2: the active document carrying a marker (token or <c>AIBA_…:</c>), or none: <c>docType, marker</c>.</summary>
+    public const string FindMarker = "findMarker";
+    /// <summary>Write v2: write schemas of documents and the members of enums: <c>docTypes?[], enums?[]</c>.</summary>
+    public const string WriteMetadata = "writeMetadata";
     public const string Sweep = "sweep";
     public const string Cancel = "cancel";
 }
