@@ -20,6 +20,56 @@ public class AdapterReadTests
     [InlineData("", false)]
     public void Only_a_select_is_run(string text, bool ok) => Assert.Equal(ok, QueryService.IsSelect(text));
 
+    [Theory]
+    [InlineData("302345678", true)]
+    [InlineData(" 30234567812345 ", true)]
+    [InlineData("30234567", false)]
+    [InlineData("3023456789", false)]
+    [InlineData("30234567\" ИЛИ 1=1", false)]
+    [InlineData("３０２３４５６７８", false)]   // full-width digits are not ASCII digits
+    public void Only_a_9_or_14_digit_inn_reaches_the_regulated_vat_query(string inn, bool ok)
+    {
+        if (ok) Assert.Equal(inn.Trim(), VatRegulated.CheckInn(inn));
+        else Assert.Throws<ArgumentException>(() => VatRegulated.CheckInn(inn));
+    }
+
+    [Fact]
+    public void The_regulated_vat_query_is_the_old_adapters_for_the_months_last_day()
+    {
+        var q = VatRegulated.QueryText("302345678", 2024, 2);
+        Assert.Contains("Организация.ИНН = \"302345678\"", q);
+        Assert.Contains("ДатаОкончания МЕЖДУ ДАТАВРЕМЯ(2024,2,29,0,0,0) И ДАТАВРЕМЯ(2024,2,29,23,59,59)", q);
+        Assert.Contains("НаименованиеОтчета = \"Расчет НДС\" И ИсточникОтчета = \"РегламентированныйОтчетНДС\"", q);
+        Assert.Throws<ArgumentException>(() => VatRegulated.QueryText("302345678", 2024, 13));
+    }
+
+    [Fact]
+    public void A_regulated_vat_number_is_written_as_the_old_adapter_wrote_it()
+    {
+        // KAN clone, April 2026, appendix 7 row 113: COM gave the double one ulp below …233.73; oscript wrote «.73».
+        double fromCom = BitConverter.Int64BitsToDouble(BitConverter.DoubleToInt64Bits(1768272233.73) - 1);
+        Assert.NotEqual(1768272233.73, fromCom);
+        Assert.Equal("1768272233.73", IpcJson.ToNode(LegacyValue.OscriptNumber(fromCom))!.ToJsonString());
+        Assert.Equal(212192668.05m, LegacyValue.OscriptNumber(212192668.05));
+        Assert.Equal("x", LegacyValue.OscriptNumber("x"));
+        Assert.Null(LegacyValue.OscriptNumber(null));
+        Assert.Equal(7L, LegacyValue.OscriptNumber(7L));
+    }
+
+    [Fact]
+    public void A_regulated_vat_answer_is_the_old_report_vat_reply()
+    {
+        var data = new JsonObject { ["found"] = false, ["error"] = "regulated_vat_report_not_found" };
+        var ok = CommandRunner.VatRegulatedReply(IpcResponse.Success(1, new JsonObject { ["data"] = data }, 5));
+        Assert.Equal(200, (int)ok["status"]!);
+        Assert.True((bool)ok["body"]!["success"]!);
+        Assert.Equal("regulated_vat_report_not_found", (string)ok["body"]!["data"]!["error"]!);
+        var bad = CommandRunner.VatRegulatedReply(IpcResponse.Failure(1, IpcError.Of(Layers.Validation, "org_inn must be a 9- or 14-digit number"), 1));
+        Assert.True((bool)bad["ok"]!);
+        Assert.Equal(400, (int)bad["status"]!);
+        Assert.False((bool)bad["body"]!["success"]!);
+    }
+
     [Fact]
     public void A_query_1C_refused_is_answered_and_a_lost_one_retried()
     {

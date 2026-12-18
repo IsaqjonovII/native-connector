@@ -143,6 +143,15 @@ public static class LegacyValue
     };
 
     /// <summary>
+    /// A number as the old adapter wrote it: COM hands 1C's Число over as a double, which oscript held as a decimal of
+    /// at most 15 significant digits — so 1 768 272 233,73 arrived as the double …233.7299998 and was written «.73».
+    /// The same conversion here (.NET's double → decimal keeps 15 significant digits); anything else passes. Measured
+    /// on the KAN clone's April 2026 «Расчет НДС» (2026-12-19). For the old-shape answers (QUERY, VAT_REGULATED) — not
+    /// the sync rows, whose canonical form has its own number rule. Pure.
+    /// </summary>
+    public static object? OscriptNumber(object? v) => v is double d && double.IsFinite(d) ? (decimal)d : v;
+
+    /// <summary>
     /// 1C's empty date is 0001-01-01; over COM it arrives as the earliest OLE date, 0100-01-01
     /// (seen live on every empty date attribute of KAN), and oscript formatted it as "".
     /// </summary>

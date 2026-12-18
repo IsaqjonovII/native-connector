@@ -79,7 +79,7 @@ public sealed class QueryService
                 {
                     var v = cursor.Call("Получить", ctx.Error, i);
                     if (OneCValue.IsCom(v)) rowScope.Add(v, names[i]);
-                    row[names[i]] = guids ? LegacyValue.Guid(v, ctx) : LegacyValue.Slow(v, ctx);
+                    row[names[i]] = LegacyValue.OscriptNumber(guids ? LegacyValue.Guid(v, ctx) : LegacyValue.Slow(v, ctx));
                 }
                 catch (OneCException) when (!strict)
                 {

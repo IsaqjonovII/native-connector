@@ -546,10 +546,26 @@ public sealed class CommandRunner(Supervisor sup, RustSyncTarget target, string 
             await FinishAsync(c, env.Identity, started, CommandOutcome.Succeeded, AdapterGetReply(get, got), null, ct);
             return;
         }
+        if (method == VatRegulatedMethod)
+        {
+            var vat = await HostAsync(Ops.VatRegulated, new JsonObject
+            {
+                ["org_inn"] = env.Payload["org_inn"]?.DeepClone(),
+                ["year"] = env.Payload["year"]?.DeepClone(),
+                ["month"] = env.Payload["month"]?.DeepClone(),
+            }, timeoutMs, ct);
+            if (!vat.Ok && ReadRetryable(vat.Error!))
+            {
+                await FinishAsync(c, env.Identity, started, CommandOutcome.Retry, null, CommandError.FromHost(vat.Error!, false), ct);
+                return;
+            }
+            await FinishAsync(c, env.Identity, started, CommandOutcome.Succeeded, VatRegulatedReply(vat), null, ct);
+            return;
+        }
         if (method != "QUERY")
         {
             await FinishAsync(c, env.Identity, started, CommandOutcome.Succeeded,
-                AdapterReadRefused($"method {method} is not run by the native Connector (QUERY and GET only)", "unsupported"), null, ct);
+                AdapterReadRefused($"method {method} is not run by the native Connector (QUERY, GET and {VatRegulatedMethod} only)", "unsupported"), null, ct);
             return;
         }
         var args = new JsonObject { ["query"] = env.Payload["query"]?.DeepClone() };
@@ -579,6 +595,19 @@ public sealed class CommandRunner(Supervisor sup, RustSyncTarget target, string 
         var rows = resp.Result?["rows"]?.DeepClone() ?? new JsonArray();
         return Capped(Answer(200, new JsonObject { ["success"] = true, ["data"] = rows }), "ПЕРВЫЕ / ГДЕ / fewer columns");
     }
+
+    /// <summary>The cloud's <c>adapter_read</c> method for the saved regulated «Расчет НДС» (module <c>vat/regulated</c>).</summary>
+    public const string VatRegulatedMethod = "VAT_REGULATED";
+
+    /// <summary>
+    /// The old <c>/report-vat</c> answer for a host answer to <see cref="Ops.VatRegulated"/>: <c>200 {success, data}</c>
+    /// (a month with no saved report included — <c>data.found:false</c>, not an error), <c>400 {success:false, error}</c>
+    /// when 1C or the request refused it. Pure; unit-tested.
+    /// </summary>
+    public static JsonObject VatRegulatedReply(IpcResponse resp) =>
+        resp.Ok
+            ? Capped(Answer(200, new JsonObject { ["success"] = true, ["data"] = resp.Result?["data"]?.DeepClone() }), "one month, one organisation")
+            : Answer(400, new JsonObject { ["success"] = false, ["error"] = resp.Error!.Message });
 
     private static JsonObject AdapterReadRefused(string error, string code) =>
         new() { ["ok"] = false, ["status"] = null, ["body"] = null, ["error"] = error, ["error_code"] = code };

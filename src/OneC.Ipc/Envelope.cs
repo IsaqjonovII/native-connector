@@ -60,6 +60,8 @@ public static class Ops
     public const string Logs = "logs";
     /// <summary>Read-only 1C query (the old adapter's <c>/query</c>): <c>query, strict?</c> → <c>rows</c>.</summary>
     public const string Query = "query";
+    /// <summary>The saved regulated «Расчет НДС» (the old adapter's <c>/report-vat</c>): <c>org_inn, year, month</c> → <c>data</c>.</summary>
+    public const string VatRegulated = "vatRegulated";
     public const string Sweep = "sweep";
     public const string Cancel = "cancel";
     /// <summary>Dev only (host run with <c>AIBA_HOST_FAULTS=1</c>): the next calls for the base hang: <c>hangMs, count</c>.</summary>

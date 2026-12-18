@@ -65,6 +65,33 @@ public static class Dispatch
     public static bool CallBool(object target, string member, ErrorContext ctx, params object?[] args)
         => Convert.ToBoolean(Call(target, member, ctx, args));
 
+    /// <summary>
+    /// The items of a 1C collection, as <c>Для Каждого</c> walks it: its <c>_NewEnum</c> (DISPID -4) to the end. For
+    /// a Структура / Соответствие the items are КлючИЗначение objects. Each item is the caller's to track and release.
+    /// </summary>
+    public static IEnumerable<object?> Each(object target, ErrorContext ctx)
+    {
+        var d = AsDispatch(target, ctx, "Invoke", "_NewEnum");
+        var en = Invoke(d, DispIdNewEnum, "_NewEnum", FlagMethod | FlagPropertyGet, ctx, Array.Empty<object?>());
+        if (en is not CT.IEnumVARIANT e)
+            throw OneCException.Host("the object cannot be walked (no _NewEnum)", ctx, "Invoke", "_NewEnum");
+        try
+        {
+            var one = new object?[1];
+            while (e.Next(1, one, IntPtr.Zero) == 0)
+            {
+                yield return one[0];
+                one[0] = null;
+            }
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(en);
+        }
+    }
+
+    private const int DispIdNewEnum = -4;
+
     /// <summary>True when the member exists on this object. Costs one GetIDsOfNames.</summary>
     public static bool HasMember(object target, string member)
     {

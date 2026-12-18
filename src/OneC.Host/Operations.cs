@@ -179,6 +179,10 @@ public sealed class Operations
                 rows = _queries.Run(Base(r), Str(a, "query"), a["strict"]?.GetValue<bool>() ?? false,
                                     a["refs"]?.GetValue<string>() == "guid", ct).Rows
             }),
+            Ops.VatRegulated => new JsonObject
+            {
+                ["data"] = _m.Use(Base(r), ctx => VatRegulated.Read(ctx, Str(a, "org_inn"), Int(a, "year"), Int(a, "month")), ct)
+            },
             Ops.WriteMetadata => IpcJson.ToNode(_m.Use(Base(r), ctx => WriteMetadata.Read(ctx, Names(a, "docTypes"), Names(a, "enums"), Names(a, "catalogs")), ct)),
             Ops.AdapterSchema => IpcJson.ToNode(new { data = _m.Use(Base(r), ctx => AdapterSchema.Read(ctx, Str(a, "kind"), Str(a, "name")), ct) }),
             Ops.CatalogCreate => Catalog(_catalogWriter.Create(Base(r), Str(a, "catalog"),
@@ -585,6 +589,15 @@ public sealed class Operations
 
     private static string Str(JsonObject a, string k) =>
         a[k]?.GetValue<string>() is { Length: > 0 } s ? s : throw new ArgumentException($"'{k}' missing");
+
+    /// <summary>A required whole number, sent as a JSON number or a numeric string (the old adapter took both).</summary>
+    private static int Int(JsonObject a, string k) => a[k] switch
+    {
+        JsonValue v when v.TryGetValue(out int i) => i,
+        JsonValue v when v.TryGetValue(out string? s) && int.TryParse(s, System.Globalization.NumberStyles.None,
+                                                                         System.Globalization.CultureInfo.InvariantCulture, out int p) => p,
+        _ => throw new ArgumentException($"'{k}' must be a whole number")
+    };
 
     private static DateTime? OptDate(JsonObject a, string k) =>
         a[k] is JsonNode n ? DateTime.Parse(n.GetValue<string>(), null, System.Globalization.DateTimeStyles.RoundtripKind) : null;
