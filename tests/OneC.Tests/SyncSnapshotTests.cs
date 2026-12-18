@@ -299,10 +299,16 @@ public sealed class SyncSnapshotTests : IDisposable
         Assert.Empty(offenders);
     }
 
-    private static string FindRepo()
+    /// <summary>The repository this test file was compiled from: found from the source path, so an out-of-tree build
+    /// (<c>--artifacts-path</c>) finds the same tree; the bin directory is tried only when the source is gone.</summary>
+    private static string FindRepo([System.Runtime.CompilerServices.CallerFilePath] string source = "")
     {
-        var d = new DirectoryInfo(AppContext.BaseDirectory);
-        while (d is not null && !File.Exists(Path.Combine(d.FullName, "SYNC_ENGINE_ARCHITECTURE.md"))) d = d.Parent;
-        return d?.FullName ?? @"D:\aiba\1c-arch";
+        foreach (var start in new[] { Path.GetDirectoryName(source), AppContext.BaseDirectory })
+        {
+            var d = string.IsNullOrEmpty(start) ? null : new DirectoryInfo(start);
+            while (d is not null && !File.Exists(Path.Combine(d.FullName, "SYNC_ENGINE_ARCHITECTURE.md"))) d = d.Parent;
+            if (d is not null) return d.FullName;
+        }
+        throw new DirectoryNotFoundException("the repository (SYNC_ENGINE_ARCHITECTURE.md) is not above the test source or its bin directory");
     }
 }

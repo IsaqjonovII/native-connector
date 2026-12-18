@@ -229,4 +229,29 @@ public sealed class SyncSchedulerTests
         await loop.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(agents["a"].All(a => a.Stopped || a.Finish.Task.IsCompleted));
     }
+
+    /// <summary>A base AIBA just wrote to goes ahead of every routine base, even with all slots taken.</summary>
+    [Fact]
+    public void AWrittenBaseJumpsTheQueue()
+    {
+        var (s, stat, demand, agents) = Make(new SyncBudgets { MaxActiveBases = 2 });
+        for (int i = 0; i < 4; i++) { s.AddBase("b" + i, false, null); demand.Pending["b" + i] = new BaseDemand(SyncPriority.Snapshot, _now); }
+        foreach (var w in new[] { "w1", "w2", "w3" }) s.AddBase(w, false, null);
+        s.Tick();
+        Settle();
+        Assert.Equal(2, s.ActiveBases.Count);
+        foreach (var w in new[] { "w1", "w2", "w3" }) s.Urgent(w);
+        s.Tick();
+        Settle();
+        // Two on their own slots, at once; the third (no urgent slot left) jumps the normal queue: one normal base is
+        // told to stop for it — and only one.
+        Assert.Contains("w1", s.ActiveBases);
+        Assert.Contains("w2", s.ActiveBases);
+        Assert.DoesNotContain("w3", s.ActiveBases);
+        Assert.Equal(1, agents.Values.SelectMany(a => a).Count(a => a.Stopped));
+        Assert.Equal(SyncPriority.Destructive, agents["w1"][0].Seen!.Priority);
+        for (int i = 0; i < 50 && !s.ActiveBases.Contains("w3"); i++) { s.Tick(); Settle(); }
+        Assert.Contains("w3", s.ActiveBases);
+        s.Urgent("nobody");                                                         // unknown base: nothing happens
+    }
 }

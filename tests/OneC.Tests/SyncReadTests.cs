@@ -15,13 +15,33 @@ public class SyncReadUnitTests
     [Fact]
     public void NotFoundSaysWhetherTheObjectOrTheTableIsMissing()
     {
-        var obj = OneCException.Host($"Справочник.Номенклатура {Guid.NewGuid()} not found", ErrorContext.None, "catalog", "Номенклатура");
-        var doc = OneCException.Host($"Документ.ПоступлениеТоваровУслуг {Guid.NewGuid()} not found", ErrorContext.None, "document", "X");
-        var table = OneCException.Host("catalog 'НетТакого' not found", ErrorContext.None, "catalog", "НетТакого");
+        var obj = OneCException.Host($"Справочник.Номенклатура {Guid.NewGuid()} not found", ErrorContext.None, "catalog", "Номенклатура",
+                                     notFound: OneCException.MissingObject);
+        var doc = OneCException.Host($"Документ.ПоступлениеТоваровУслуг {Guid.NewGuid()} not found", ErrorContext.None, "document", "X",
+                                     notFound: OneCException.MissingObject);
+        var table = OneCException.Host("catalog 'НетТакого' not found", ErrorContext.None, "catalog", "НетТакого",
+                                       notFound: OneCException.MissingMetadata);
         Assert.Equal(("notFound", "object"), (Operations.FromOneC(obj).Kind, Operations.FromOneC(obj).NotFoundScope));
         Assert.Equal("object", Operations.FromOneC(doc).NotFoundScope);
         Assert.Equal("metadata", Operations.FromOneC(table).NotFoundScope);
         Assert.Null(Operations.FromOneC(OneCException.Host("boom", ErrorContext.None, "x", "y")).NotFoundScope);
+    }
+
+    [Fact]
+    public void NotFoundTextAloneIsNeverATableMissing()
+    {
+        // A file base on a share that is briefly away, or a 1C version not installed: their text says "not found",
+        // and reading that as "no such table" switched the table off for good with complete coverage.
+        var share = OneCException.Host(@"1Cv8.1CD not found at: \\srv\bases\kan", ErrorContext.None, "Connect",
+                                       category: ErrorCategory.Path, retryable: true);
+        var comcntr = OneCException.Host(@"comcntr.dll not found — 1C version not installed: C:\x", ErrorContext.None, "Load");
+        foreach (var e in new[] { share, comcntr })
+        {
+            var ipc = Operations.FromOneC(e);
+            Assert.Null(ipc.Kind);
+            Assert.Null(ipc.NotFoundScope);
+        }
+        Assert.True(Operations.FromOneC(share).Retryable);
     }
 
     [Fact]

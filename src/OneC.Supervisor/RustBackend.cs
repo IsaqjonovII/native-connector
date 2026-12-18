@@ -25,12 +25,34 @@ internal static class RustBackend
         return (new RustSyncTarget(http, new ServiceSecretCredential(service), connectionId), http);
     }
 
-    private static (HttpClient Http, string Service) Client(string spec, string secretsFile)
+    /// <summary>Several connections of the one local instance, over one HTTP client.</summary>
+    public static RustConnectionsTarget Connect(string spec, string secretsFile, IReadOnlyList<string> connectionIds, HttpFaults faults)
     {
+        foreach (var id in connectionIds)
+            if (!long.TryParse(id, out _)) throw new ArgumentException($"rust target: connectionId must be the Rust connection id (a number), not \"{id}\"");
+        var (http, service) = Client(spec, secretsFile, faults);
+        return new RustConnectionsTarget(connectionIds.Distinct().Select(id => new RustSyncTarget(http, new ServiceSecretCredential(service), id)));
+    }
+
+    /// <summary>The device lease against the local instance: as the service (no user, so no v2 writer pin), or — when
+    /// the secrets file names a test user's <c>bearer</c> JWT — as that user, so the bench can run v2 writes.</summary>
+    public static DeviceLeaseClient DeviceLease(string spec, string secretsFile, HttpFaults faults)
+    {
+        var (http, service) = Client(spec, secretsFile, faults);
+        IRustCredential credential = JsonNode.Parse(File.ReadAllText(secretsFile))!["bearer"]?.GetValue<string>() is { Length: > 0 } bearer
+            ? new BearerCredential(_ => Task.FromResult(bearer))
+            : new ServiceSecretCredential(service);
+        return new DeviceLeaseClient(http, credential, "local-" + Environment.MachineName, "local");
+    }
+
+    private static (HttpClient Http, string Service) Client(string spec, string secretsFile, HttpFaults? faults = null)
+    {
+        faults ??= new HttpFaults();
+        faults.InnerHandler = new HttpClientHandler();
         var s = JsonNode.Parse(File.ReadAllText(secretsFile))!;
         string url = spec.StartsWith(Scheme, StringComparison.Ordinal) ? spec[Scheme.Length..] : (string)s["url"]!;
         if (!new Uri(url).IsLoopback) throw new ArgumentException("rust target must be a loopback URL (D-2: local instance only, never a shared or production server)");
-        return (new HttpClient { BaseAddress = new Uri(url.TrimEnd('/') + "/"), Timeout = TimeSpan.FromMinutes(5) }, (string)s["service"]!);
+        return (new HttpClient(faults) { BaseAddress = new Uri(url.TrimEnd('/') + "/"), Timeout = TimeSpan.FromMinutes(5) }, (string)s["service"]!);
     }
 
     /// <summary>

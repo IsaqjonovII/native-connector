@@ -27,12 +27,26 @@ internal static class NextBackend
         new[] { AllowedHost }.Concat(configured ?? Array.Empty<string>())
             .Select(h => h.Trim().ToLowerInvariant()).Where(h => h.Length > 0).Distinct().ToList();
 
-    /// <summary>Is <paramref name="root"/> a host this run may sync with? Pure; unit-tested.</summary>
+    /// <summary>
+    /// Is <paramref name="root"/> a host this run may sync with? A listed host over HTTPS, or a local AIBA Next
+    /// stack on this machine (plain http on loopback, the custom <c>cloud.json</c> with <c>"next": true</c>):
+    /// a token sent there never leaves the machine. Pure; unit-tested.
+    /// </summary>
     public static bool Allowed(Uri root, IReadOnlyList<string> hosts) =>
-        root.Scheme == Uri.UriSchemeHttps && hosts.Contains(root.Host.ToLowerInvariant());
+        (root.Scheme == Uri.UriSchemeHttps && hosts.Contains(root.Host.ToLowerInvariant()))
+        || (root.Scheme == Uri.UriSchemeHttp && root.IsLoopback);
 
-    public static (RustConnectionsTarget Target, CloudClient Cloud) Connect(string sessionDir, string envKey, IReadOnlyList<string> connectionIds, HttpFaults faults,
-                                                                            IEnumerable<string>? allowedHosts = null)
+    /// <summary>
+    /// What <see cref="Connect"/> opens: the sync target (one Rust connection per base), the shared session, and the
+    /// device lease (C2) on the same client and credential. Deconstructs as the old (Target, Cloud) pair.
+    /// </summary>
+    public sealed record Connected(RustConnectionsTarget Target, CloudClient Cloud, DeviceLeaseClient Lease)
+    {
+        public void Deconstruct(out RustConnectionsTarget target, out CloudClient cloud) { target = Target; cloud = Cloud; }
+    }
+
+    public static Connected Connect(string sessionDir, string envKey, IReadOnlyList<string> connectionIds, HttpFaults faults,
+                                     IEnumerable<string>? allowedHosts = null)
     {
         var env = CloudEnvironment.Find(sessionDir, envKey);
         if (!env.IsNext || env.Key != envKey)
@@ -43,6 +57,9 @@ internal static class NextBackend
             throw new InvalidOperationException($"sync next target resolved to {root}: refused (allowed: {string.Join(", ", hosts)})");
         var cloud = new CloudClient(env, new SessionStore(sessionDir), DeviceId.Get());
         if (!cloud.SignedIn) throw new InvalidOperationException($"no {env.Label} session in {sessionDir}: sign in to AIBA in the app first");
+        // C1/C2: AIBA refused the shared session (a 400/401 from /auth/refresh — never a 5xx or a network
+        // error): the client has forgotten it, and the app is told at once, even while it sits in the tray.
+        cloud.SessionEnded += (_, _) => AppSignals.SessionEnded();
         foreach (var id in connectionIds)
             if (!long.TryParse(id, out _)) throw new ArgumentException($"sync next target: connectionId must be the Rust connection id (a number), not \"{id}\"");
 
@@ -50,7 +67,9 @@ internal static class NextBackend
         var http = new HttpClient(faults) { BaseAddress = root, Timeout = TimeSpan.FromMinutes(5) };
         var credential = new BearerCredential(
             _ => Task.FromResult(cloud.Session?.AccessToken ?? throw new InvalidOperationException($"signed out of {env.Label}")),
-            cloud.RefreshAccessAsync);
-        return (new RustConnectionsTarget(connectionIds.Distinct().Select(id => new RustSyncTarget(http, credential, id))), cloud);
+            cloud.RefreshAccessAsync,
+            () => cloud.CloudUnreachable);
+        var lease = new DeviceLeaseClient(http, credential, DeviceId.Get(), DeviceId.InstallId(sessionDir), () => cloud.SignedIn);
+        return new Connected(new RustConnectionsTarget(connectionIds.Distinct().Select(id => new RustSyncTarget(http, credential, id))), cloud, lease);
     }
 }

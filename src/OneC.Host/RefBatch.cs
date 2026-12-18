@@ -91,6 +91,9 @@ public sealed class RefBatch : IDisposable
                     foreach (var lines in sections.Values.OfType<List<Dictionary<string, object?>>>())
                         foreach (var line in lines) PatchOne(line);
                     break;
+                case Dictionary<string, object?> refObject:                    // refs=objects: {id, type, name}
+                    PatchOne(refObject);
+                    break;
             }
         }
     }

@@ -107,6 +107,95 @@ public sealed class SyncEngineTests : IDisposable
     /// a whole one; catalogs are never listed; a failed report is sent again on the next activation.
     /// </summary>
     [Fact]
+    public async Task ABaseOneCRefusesWaitsHalfAnHourAndSaysWhy()
+    {
+        // Wrong 1C version for the server: retried every few minutes it only hammers 1C (old 9b4220c).
+        _onec.FailWith = t => t == "Doc" ? new OneCTerminalException("version", "Различаются версии клиента и сервера (8.3.15.1565 - 8.3.18.1289)") : null;
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => db.Read(tx => tx.GetMeta(BaseSyncAgent.TerminalKey("b"))) == "version");
+        var until = SyncDb.ParseIso(db.Read(tx => tx.GetMeta(BaseSyncAgent.BackoffKey("b")))!);
+        Assert.True(until - DateTimeOffset.UtcNow > TimeSpan.FromMinutes(25));
+        Assert.Contains("version", host.Status()[0].LastError);
+    }
+
+    [Fact]
+    public async Task PagesTooBigShrinkAndAPoisonDocumentIsSteppedOver()
+    {
+        // Pages of more than 3 documents do not fit; document 5 cannot be read even alone (old afcaca7 / 9a865d3:
+        // the same 500-row page and the same document were retried forever and the tables after it never came).
+        _onec.TooBigAbove = 3;
+        string poison = FakeOneC.Guid(5);
+        _onec.Poison.Add(poison);
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => target.Count("conn", Doc.Table) == 11 && target.Count("conn", Acc.Table) == 12 &&
+                                (host.Status()[0].LastError ?? "").Contains(poison));
+        Assert.NotNull(db.Read(tx => tx.GetMeta(OneC.Sync.Snapshot.SnapshotRunner.ParkedKey("b", Doc.Table, poison))));
+        Assert.True(target.Coverage("conn", Doc.Table) is { Complete: false, DataFrom: null }, "coverage stays loading while a document is parked");
+        Assert.Contains(db.Read(tx => tx.PeekWork("b", 100)), w => w.ObjectKey == poison);  // retried on its own
+    }
+
+    [Fact]
+    public async Task PresenceSaysUnreachableWhenTheBaseCannotConnect()
+    {
+        // "Lazy mode lies": every base reported active, wrong password and all, and the cloud routed writes to it.
+        var target = new StubSyncTarget(StubMode.V3);
+        var db = SyncDb.Open(Path.Combine(_dir, "presence.db"));
+        using var _ = db;
+        var host = new SyncEngineHost(db, target, _onec, new[] { new BasePlan("b", false, _log, "conn", new[] { Cat }) },
+                                      new SyncBudgets { FeedPollActive = TimeSpan.Zero, FeedPollIdle = TimeSpan.Zero })
+        {
+            ReportStatusEvery = TimeSpan.FromMilliseconds(50),
+            Health = _ => (false, "3 connect failure(s) in a row")
+        };
+        host.Start();
+        await Until(host, () => target.Calls.Contains("status conn unreachable"));
+        Assert.DoesNotContain("status conn active", target.Calls);
+        await host.StopAsync();
+        Assert.Contains("status conn stopped", target.Calls);
+    }
+
+    /// <summary>Every base's heartbeat in one call when the backend takes it; one call per base when it has no route.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AllBasesReportInOneStatusCallWhenTheBackendTakesIt(bool batch)
+    {
+        var target = new StubSyncTarget(StubMode.V3) { StatusBatch = batch };
+        var db = SyncDb.Open(Path.Combine(_dir, $"batch-{batch}.db"));
+        using var _ = db;
+        var plans = Enumerable.Range(1, 3).Select(i => new BasePlan("b" + i, false, _log, "conn" + i, new[] { Cat })).ToArray();
+        var host = new SyncEngineHost(db, target, _onec, plans, new SyncBudgets { FeedPollActive = TimeSpan.Zero, FeedPollIdle = TimeSpan.Zero })
+        {
+            ReportStatusEvery = TimeSpan.FromMilliseconds(50)
+        };
+        host.Start();
+        await Until(host, () => target.Calls.Count(c => c.StartsWith("status conn", StringComparison.Ordinal)) >= 6);
+        await host.StopAsync();
+        Assert.Equal(batch, target.Calls.Contains("statusbatch 3"));
+        Assert.All(new[] { "conn1", "conn2", "conn3" }, c => Assert.Contains($"status {c} stopped", target.Calls));
+    }
+
+    [Theory]
+    [InlineData(500, 30_000, 250)]          // 30 s for a 15 s target: half
+    [InlineData(500, 2_000, 500)]           // fast but already at the default: stays
+    [InlineData(100, 2_000, 200)]           // fast: grows back, doubling
+    [InlineData(1, 600_000, 1)]             // never below one row
+    public void PageSizeFollowsWhatPagesCost(int size, int tookMs, int expected) =>
+        Assert.Equal(expected, OneC.Sync.Snapshot.SnapshotRunner.NextSize(size, TimeSpan.FromMilliseconds(tookMs), 500, TimeSpan.FromSeconds(15)));
+
+    [Theory]
+    [InlineData("Различаются версии клиента и сервера (8.3.15.1565 - 8.3.18.1289)")]
+    [InlineData("Different client and server versions (8.3.15.1565 - 8.3.18.1289)")]
+    [InlineData("Для работы с информационной базой требуется версия платформы 8.3.17 или выше")]
+    [InlineData("platform version 8.3.17 or above is required. Current version 8.3.15.1565")]
+    public void VersionMismatchIsAVersionErrorNotANetworkOne(string message) =>
+        Assert.Equal(OneC.Interop.ErrorCategory.Version, OneC.Interop.ErrorCategory.Classify(message));
+
+    [Fact]
     public async Task CoverageIsLoadingBeforeTheFirstRowAndTheRealReachAfter()
     {
         var target = new StubSyncTarget(StubMode.V3);
@@ -333,5 +422,132 @@ public sealed class SyncEngineTests : IDisposable
         Assert.Equal(SyncModes.Recovery, host.Status()[0].Mode);
         Assert.Contains("state lost", host.Status()[0].Reason);
         Assert.Null(db.RecoveryRequired);
+    }
+
+    // ---------------- sync.pull ----------------
+
+    /// <summary>Drives the scheduler until the pull answers.</summary>
+    private static async Task<PullResult> Pulled(SyncEngineHost host, Task<PullResult> pull)
+    {
+        await Until(host, () => pull.IsCompleted);
+        return await pull;
+    }
+
+    [Fact]
+    public async Task APullReadsItsTablesAgainInFullAndUploadsThem()
+    {
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => host.Status()[0].Mode == SyncModes.Incremental && host.Status()[0].PendingWork == 0);
+        // A change the log never told about: only a fresh read brings it.
+        _onec.Tables["Cat"][6]["name"] = "changed unseen";
+        _onec.Tables["Cat"][6]["dataVersion"] = FakeOneC.Version(2);
+        var r = await Pulled(host, host.PullAsync("b", new[] { Cat.Table }, false, CancellationToken.None));
+        Assert.Null(r.Error);
+        Assert.Equal(40, r.Rows![Cat.Table]);
+        Assert.Single(r.Rows);
+        Assert.Contains("changed unseen", target.Rows("conn", Cat.Table)[FakeOneC.Guid(7)]);
+        // The first copy's checkpoints stay; the pull's own run leaves nothing behind.
+        Assert.Empty(db.Read(tx => tx.GetSlices("b", Cat.Table, BaseSyncAgent.PullRunId)));
+        Assert.Equal(SyncModes.Incremental, host.Status()[0].Mode);
+    }
+
+    [Fact]
+    public async Task AFullPullWithoutTablesReadsEveryTable()
+    {
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => host.Status()[0].Mode == SyncModes.Incremental && host.Status()[0].PendingWork == 0);
+        var r = await Pulled(host, host.PullAsync("b", null, true, CancellationToken.None));
+        Assert.Null(r.Error);
+        Assert.Equal((40L, 12L, 12L), (r.Rows![Cat.Table], r.Rows[Doc.Table], r.Rows[Acc.Table]));
+    }
+
+    [Fact]
+    public async Task APullWithoutTablesWaitsForTheBasesNormalRunAndCountsWhatItSent()
+    {
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => host.Status()[0].Mode == SyncModes.Incremental && host.Status()[0].PendingWork == 0);
+        _onec.Tables["Cat"][4]["name"] = "renamed in 1C";
+        _onec.Tables["Cat"][4]["dataVersion"] = FakeOneC.Version(2);
+        Log("_$Data$_.Update", "Справочник.Cat", FakeOneC.Guid(5));
+        var r = await Pulled(host, host.PullAsync("b", null, false, CancellationToken.None));
+        Assert.Null(r.Error);
+        Assert.Equal(1, r.Rows!.GetValueOrDefault(Cat.Table));
+        Assert.Contains("renamed in 1C", target.Rows("conn", Cat.Table)[FakeOneC.Guid(5)]);
+        // Nothing new: still answered, with nothing uploaded.
+        var again = await Pulled(host, host.PullAsync("b", null, false, CancellationToken.None));
+        Assert.Null(again.Error);
+        Assert.Empty(again.Rows!);
+    }
+
+    [Fact]
+    public async Task APullOfATableTheBaseDoesNotSyncIsRefused()
+    {
+        var (host, db) = Engine(new StubSyncTarget(StubMode.V3));
+        using var _ = db;
+        var r = await host.PullAsync("b", new[] { Cat.Table, "Catalog_Nope" }, false, CancellationToken.None);
+        Assert.Contains("Catalog_Nope", r.Error);
+        Assert.False(r.Retryable);
+        Assert.NotNull((await host.PullAsync("other", null, false, CancellationToken.None)).Error);
+    }
+
+    [Fact]
+    public async Task APullOfATableOneCDoesNotHaveFailsWithoutRetry()
+    {
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => host.Status()[0].Mode == SyncModes.Incremental && host.Status()[0].PendingWork == 0);
+        _onec.FailWith = t => t == "Cat" ? new OneCMetadataMissingException("Справочник.Cat") : null;
+        var r = await Pulled(host, host.PullAsync("b", new[] { Cat.Table }, false, CancellationToken.None));
+        Assert.Contains("not in this 1C base", r.Error);
+        Assert.False(r.Retryable);
+    }
+
+    [Fact]
+    public async Task APullOfAPausedBaseIsRefused()
+    {
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => host.Status()[0].Mode == SyncModes.Incremental && host.Status()[0].PendingWork == 0);
+        Assert.True(host.Pause("b"));
+        var r = await Pulled(host, host.PullAsync("b", new[] { Cat.Table }, false, CancellationToken.None));
+        Assert.Contains("paused", r.Error);
+        Assert.False(r.Retryable);
+    }
+
+    [Fact]
+    public async Task APullThatIsNotServedBeforeItsDeadlineIsDropped()
+    {
+        var (host, db) = Engine(new StubSyncTarget(StubMode.V3));
+        using var _ = db;
+        // No scheduler rounds: the base is never activated.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => host.PullAsync("b", new[] { Cat.Table }, false, deadline.Token));
+    }
+
+    [Fact]
+    public async Task APullJoinsTheRunningActivationInsteadOfStartingASecond()
+    {
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => host.Status()[0].Mode == SyncModes.Incremental && host.Status()[0].PendingWork == 0);
+        _onec.ReadDelayMs = 30;
+        _onec.PeakConcurrentReads = 0;
+        _onec.Tables["Cat"][4]["dataVersion"] = FakeOneC.Version(3);
+        Log("_$Data$_.Update", "Справочник.Cat", FakeOneC.Guid(5));
+        host.Scheduler.Tick();                                                  // a normal run is going
+        Assert.Contains("b", host.Scheduler.ActiveBases);
+        var r = await Pulled(host, host.PullAsync("b", new[] { Cat.Table }, false, CancellationToken.None));
+        Assert.Null(r.Error);
+        Assert.Equal(40, r.Rows![Cat.Table]);
+        Assert.Equal(1, _onec.PeakConcurrentReads);                             // never two runs of the base reading at once
     }
 }

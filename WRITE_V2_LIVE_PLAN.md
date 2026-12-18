@@ -15,8 +15,10 @@ what they showed to be fragile or not worth it. What changed and why is at the e
 | Never runs later behind the user's back | yes: aiba-next cancels a live write nobody took (cancel is atomic against the lease); a 3-minute expiry is the backstop if aiba-next dies mid-wait | no: that is the point of the mode |
 | After pickup | identical: same steps, report, retry rules, ledger, monitoring | identical |
 
-The relay path (old Connector) is live by nature and stays as it is. An explicit `queue` request on a base that
-is not on v2 is refused (`queue_needs_v2`), never silently sent live.
+These are SEND modes on a base whose write path is `native`. The base's other write path, `relay` (the Tauri
+Connector's socket), is live by nature and stays as it is — both paths are supported (`WRITE_V2_CONTRACT.md` §0;
+renamed 2026-10-23 from `v2` / `old`). An explicit `queue` request on a `relay` base is refused
+(`queue_needs_native`, was `queue_needs_v2`), never silently sent live.
 
 Contract decision 2 ("an offline v2 write is queued for 30 minutes; a stale connector does not refuse at submit")
 stays the default; live is an explicit opt-in per send. Amended in `WRITE_V2_CONTRACT.md`.
@@ -67,7 +69,7 @@ aiba-next, from `write-health`, per send (never cached):
       "connector_busy", can_queue: true}`.
     - `Queued` → dispatch row stays `pending` with `request_id = v2:<id>` and stage `queued`; `{status: "queued",
       do_not_resend: true, write_id}`. The reconciler finishes the row as for any pending v2 write.
-    - explicit `queue` on a base that is not v2 → `{status: "error", error_code: "queue_needs_v2"}`.
+    - explicit `queue` on a `relay` base → `{status: "error", error_code: "queue_needs_native"}`.
 
 ### Frontend (`_wt-fe-write-v2`) — needs the owner's visual approval
 13. The bank dialog and drawer send `write_mode: "live"`. Bulk sends none (queue).

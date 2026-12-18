@@ -12,7 +12,8 @@ public enum WorkFlags
     Refresh = 16,           // table-level: independent information register
     Verify = 32,            // table-level: version scan
     ApprovedDelete = 64,    // a delete the user approved after a policy refusal (§10)
-    Force = 128             // send even when 1C's version is unchanged: a referenced item's name changed
+    Force = 128,            // send even when 1C's version is unchanged: a referenced item's name changed
+    Referrers = 256         // a catalog item was renamed: find what shows its name (own item, table "<table>#referrers")
 }
 
 public static class WorkKinds
@@ -23,9 +24,14 @@ public static class WorkKinds
     public const string RefreshRegister = "refresh_register";
     public const string VerifyTable = "verify_table";
     public const string ApprovedDelete = "approved_delete";
+    public const string FollowRename = "follow_rename";
+
+    /// <summary>The work table of a rename's referrer search: never a real table, so it never merges with the item's own sync.</summary>
+    public static string ReferrersOf(string table) => table + "#referrers";
 
     /// <summary>§6 "map flags to one work item per object"; the strongest intent decides.</summary>
     public static string For(WorkFlags f) =>
+        f.HasFlag(WorkFlags.Referrers) ? FollowRename :
         f.HasFlag(WorkFlags.ApprovedDelete) ? ApprovedDelete :
         f.HasFlag(WorkFlags.Deleted) ? DeleteObject :
         f.HasFlag(WorkFlags.Movements) ? SyncRecorder :

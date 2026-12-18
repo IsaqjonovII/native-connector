@@ -6,7 +6,22 @@ namespace OneC.Sessions;
 public sealed record PoolStats(
     string BaseName, string Kind, int Live, int Idle, int InUse,
     long Created, long Retired, long Recycled, long Evicted, long Broken, long Rents, long Waits,
-    long ConnectRetries = 0, int ConnectFailuresInARow = 0);
+    long ConnectRetries = 0, int ConnectFailuresInARow = 0,
+    string? LastConnectError = null, bool BreakerOpen = false,
+    // D55: calls still inside 1C after their callers gave up, and a Connect that outlived its first caller.
+    int Hung = 0, DateTime? HungSinceUtc = null, long? ConnectingMs = null, long? LastConnectMs = null,
+    string State = PoolStates.Healthy, string? StateReason = null);
+
+/// <summary>A base's health as its pool sees it (D55). The supervisor and the cloud read the same words.</summary>
+public static class PoolStates
+{
+    /// <summary>Answering (or not used yet).</summary>
+    public const string Healthy = "healthy";
+    /// <summary>Answering, with trouble: a hung call below the limit, a Connect still running, recent connect failures.</summary>
+    public const string Degraded = "degraded";
+    /// <summary>Not taking work: the connect breaker is open, too many calls hang, or a Connect runs past its wait.</summary>
+    public const string Unavailable = "unavailable";
+}
 
 /// <summary>
 /// Warm sessions for one base. Lazy: nothing exists until the first Rent. Bounded: never
@@ -32,6 +47,9 @@ public sealed class BasePool : IDisposable
     public OneCBase Base { get; }
     public int MaxSessions { get; }
 
+    /// <summary>Tests only: replaces the 1C Connect of this pool's sessions.</summary>
+    internal Func<OneCBase, object>? ConnectForTest { get; init; }
+
     internal BasePool(object connector, OneCBase b, PoolOptions opt,
                       Func<OneCBase, string?> tryTakeBudget, Action returnBudget,
                       Action<OneCBase> connected)
@@ -49,17 +67,157 @@ public sealed class BasePool : IDisposable
     public PoolStats Stats()
     {
         lock (_lock)
+        {
+            int failures = Volatile.Read(ref _connectFailures);
+            // The base's health as the cloud should see it (A7): open while connects fail and the cooldown runs.
+            bool breaker = failures >= BreakerThreshold && DateTime.UtcNow - _lastConnectFailureUtc < BreakerCooldown;
+            DateTime? hungSince = _hung.Select(w => w.BusySinceUtc).Where(t => t is not null).Min();
+            // The oldest Connect still running: handed off to the background, or still waited for by its renter.
+            DateTime? openSince = _connecting.Select(w => w.OpenedUtc).Concat(_opening).Cast<DateTime?>().Min();
+            long? connectingMs = openSince is { } o ? (long)(DateTime.UtcNow - o).TotalMilliseconds : null;
+            string? down = breaker ? $"connect failed {failures} times in a row: {_lastConnectError?.Message}" : UnresponsiveLocked();
+            string? trouble = _hung.Count > 0 ? $"{_hung.Count} call(s) still inside 1C after their callers gave up"
+                            : connectingMs is { } ms && (_connecting.Count > 0 || ms > _opt.SlowConnect.TotalMilliseconds)
+                                ? $"a connect has been running for {ms / 1000} s"
+                            : failures > 0 ? $"{failures} connect failure(s) in a row" : null;
             return new PoolStats(Base.Name, Base.Kind, _all.Count, _idle.Count,
                                  _all.Count - _idle.Count, _created, _retired, _recycled,
                                  _evicted, _broken,
                                  _rents, _waits, Interlocked.Read(ref _connectRetries),
-                                 Volatile.Read(ref _connectFailures));
+                                 failures, failures > 0 ? _lastConnectError?.Message : null, breaker,
+                                 _hung.Count, hungSince, connectingMs, _lastConnectMs,
+                                 down is not null ? PoolStates.Unavailable : trouble is not null ? PoolStates.Degraded : PoolStates.Healthy,
+                                 down ?? trouble);
+        }
+    }
+
+    // ---- D55: a base that stops answering ----
+    // A 1C call cannot be interrupted. When its caller gives up, the session stays inside 1C ("hung"): it leaves the
+    // pool but keeps its budget slot until its thread really ends. A Connect that outlives its caller goes on in the
+    // background and joins the pool if it succeeds. Past the limits below the base takes no work — renters fail at
+    // once, retryable and with nothing started — so a dead base cannot fill the host with replacement sessions.
+
+    private readonly HashSet<SessionWorker> _hung = new();
+    /// <summary>Connects that outlived their renters and go on in the background — several when warm-base connects all turn slow.</summary>
+    private readonly List<SessionWorker> _connecting = new();
+    private long? _lastConnectMs;
+    /// <summary>When each Connect still waited for by its renter was claimed (AcquireSession step 2).</summary>
+    private readonly List<DateTime> _opening = new();
+
+    /// <summary>Hung calls that make the base unavailable: half its sessions, at least one.</summary>
+    public int HungLimit => Math.Max(1, MaxSessions / 2);
+
+    /// <summary>Why the base takes no work now, or null. Caller holds <c>_lock</c>.</summary>
+    private string? UnresponsiveLocked()
+    {
+        if (_hung.Count >= HungLimit)
+        {
+            var since = _hung.Select(w => w.BusySinceUtc).Where(t => t is not null).Min();
+            return $"'{Base.Name}' is not answering: {_hung.Count} call(s) still inside 1C" +
+                   (since is { } s ? $" since {s.ToLocalTime():HH:mm:ss}" : "") +
+                   " after their callers gave up; no new session is opened until they return";
+        }
+        // Only a base with no working session is down for a slow Connect. With one, an extra Connect running long
+        // (eco: a second session opened while a 180 s write held the first) only degrades it: renters wait for the
+        // working session instead of being refused (live, 2026-12-03, eco dropped from the lease that way).
+        if (_all.Count == 0 && _connecting.Count > 0 && DateTime.UtcNow - _connecting.Min(w => w.OpenedUtc) is var running &&
+            running > _opt.ConnectWait)
+            return $"'{Base.Name}' is not answering: a connect has been running for " +
+                   $"{running.TotalSeconds:F0} s; no other one is started until it finishes";
+        return null;
+    }
+
+    private const string ConnectRunning = "a connect for this base is still running";
+
+    private OneCException Unresponsive(string why) =>
+        OneCException.Host(why, new ErrorContext(Base.Name, null), "Rent", category: ErrorCategory.Unresponsive, retryable: true);
+
+    /// <summary>A session whose call outlived its caller: out of the pool, budget kept until its thread ends.</summary>
+    private void Abandon(SessionWorker w)
+    {
+        lock (_lock)
+        {
+            if (!_all.Remove(w)) return;
+            _hung.Add(w);
+            _broken++;
+        }
+        var since = w.BusySinceUtc ?? DateTime.UtcNow;
+        PoolLog.Write(Base.Name, "call_hung", $"session={w.Id} busyMs={(long)(DateTime.UtcNow - since).TotalMilliseconds} hung={HungCount}");
+        w.Dispose();                                            // never joins an abandoned thread
+        _ = w.Exited.ContinueWith(_ =>
+        {
+            lock (_lock) _hung.Remove(w);
+            _returnBudget();
+            PoolLog.Write(Base.Name, "hung_returned", $"session={w.Id} ms={(long)(DateTime.UtcNow - since).TotalMilliseconds} hung={HungCount}");
+        }, TaskScheduler.Default);
+    }
+
+    private int HungCount { get { lock (_lock) return _hung.Count; } }
+
+    /// <summary>A Connect that outlived its first caller (called on that caller's thread, before it throws).</summary>
+    private void StillConnecting(SessionWorker w)
+    {
+        lock (_lock) _connecting.Add(w);
+        PoolLog.Write(Base.Name, "connect_handoff", $"session={w.Id} ms={(long)(DateTime.UtcNow - w.OpenedUtc).TotalMilliseconds}");
+        _ = w.Connected.ContinueWith(_ => LateConnect(w), TaskScheduler.Default);
+    }
+
+    private void LateConnect(SessionWorker w)
+    {
+        var (_, error) = w.ConnectState;
+        bool disposed;
+        int sessions;
+        lock (_lock)
+        {
+            _connecting.Remove(w);
+            disposed = _disposed;
+            if (error is null && !disposed) { _all.Add(w); _created++; _lastConnectMs = w.ConnectMs; }
+            sessions = _all.Count;
+        }
+        // The up-front memory reservation lasts as long as the Connect does (TryCreate keeps it on hand-off).
+        _connected(Base);
+        PoolLog.Write(Base.Name, error is null ? "connect_late_end" : "connect_late_failed",
+                      $"session={w.Id} ms={w.ConnectMs} sessions={sessions}" + (error is null ? "" : $" error={LogText(error)}"));
+        if (error is not null || disposed)
+        {
+            if (error is OneCException oe) ConnectFailed(oe);
+            w.Dispose();
+            _returnBudget();
+            return;
+        }
+        // A late session is a good session: it goes to the oldest waiter, or idle.
+        ConnectSucceeded();
+        w.Adopt();
+        Park(w);
+    }
+
+    private void ConnectFailed(OneCException oe)
+    {
+        lock (_lock) { _lastConnectError = oe; _lastConnectFailureUtc = DateTime.UtcNow; }
+        if (Interlocked.Increment(ref _connectFailures) == BreakerThreshold)
+            PoolLog.Write(Base.Name, "breaker_open", $"failures={BreakerThreshold} cooldownS={BreakerCooldown.TotalSeconds:F0} error={LogText(oe)}");
+    }
+
+    private void ConnectSucceeded()
+    {
+        if (Interlocked.Exchange(ref _connectFailures, 0) >= BreakerThreshold) PoolLog.Write(Base.Name, "breaker_closed", "");
+    }
+
+    /// <summary>An error for the pool log: its category and first line only — never a connection string or payload.</summary>
+    private static string LogText(Exception e)
+    {
+        string first = e.Message.Split('\n')[0].Trim();
+        if (first.Length > 160) first = first[..160];
+        return e is OneCException oe ? $"{oe.Category}:\"{first}\"" : $"{e.GetType().Name}:\"{first}\"";
     }
 
     public SessionWorker Rent(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         Interlocked.Increment(ref _rents);
+        string? down;
+        lock (_lock) down = UnresponsiveLocked();
+        if (down is not null) throw Unresponsive(down);
 
         var sw = Stopwatch.StartNew();
         if (!_slots.Wait(_opt.RentTimeout, ct))
@@ -107,7 +265,7 @@ public sealed class BasePool : IDisposable
                     while (myTurn && _idle.Count > 0)
                     {
                         var c = _idle.Pop();
-                        if (!c.IsBroken && !ShouldRecycle(c)) { w = c; break; }
+                        if (!c.IsBroken && !ShouldRecycle(c) && !OpenedBeforeStale(c)) { w = c; break; }
                         discard.Add(c);
                         Unregister(c, c.IsBroken ? null : "recycle");
                     }
@@ -122,12 +280,35 @@ public sealed class BasePool : IDisposable
                     lock (_lock) Unregister(w, null);
                     w.Dispose();
                     Interlocked.Increment(ref _probeFailures);
+                    PoolLog.Write(Base.Name, "probe_failed", $"session={w.Id}");
                     continue;                                   // try the next idle one, or create
                 }
                 if (w is not null) { delivered = true; return w; }
 
-                // 2. A new session, if the budget allows.
-                var created = TryCreate(ct, out string? refusal);
+                // 2. A new session, if the budget allows — and if no Connect for this base is still running: a late
+                // one joins the pool and is handed to the oldest waiter (D55). A base that stopped answering
+                // meanwhile fails the wait at once.
+                string? down;
+                DateTime? opening = null;
+                lock (_lock)
+                {
+                    // A cold base's first Connect, or any slow one (eco: 245 s), is waited for, not doubled: a second
+                    // Connect competes for the same disk and licence and takes as long. Quick ones on a warm base overlap.
+                    // Checked and claimed under one lock, so two renters arriving together cannot both start one.
+                    bool connecting = _connecting.Count > 0 ||
+                                      (_all.Count == 0 && _opening.Count > 0) ||
+                                      _opening.Any(t => DateTime.UtcNow - t > _opt.SlowConnect);
+                    down = UnresponsiveLocked();
+                    if (down is null && !connecting) { opening = DateTime.UtcNow; _opening.Add(opening.Value); }
+                }
+                if (down is not null) throw Unresponsive(down);
+                string? refusal = ConnectRunning;
+                SessionWorker? created = null;
+                if (opening is { } started)
+                {
+                    try { created = TryCreate(ct, out refusal); }
+                    finally { lock (_lock) _opening.Remove(started); }
+                }
                 if (created is not null) { delivered = true; return created; }
 
                 // 3. Memory pressure, not a permanent failure: queue for a handed-back session.
@@ -138,6 +319,10 @@ public sealed class BasePool : IDisposable
                     lock (_lock) node = _waiters.AddLast(ticket);
                 }
                 var remaining = deadline - DateTime.UtcNow;
+                // Waited the whole time for another renter's Connect: nothing was started here, try again later.
+                if (remaining <= TimeSpan.Zero && refusal == ConnectRunning)
+                    throw Unresponsive($"'{Base.Name}' is still connecting; no session was free within " +
+                                       $"{_opt.RentTimeout.TotalSeconds:0} s and nothing was started");
                 if (remaining <= TimeSpan.Zero)
                     throw OneCException.Host(
                         $"cannot open a new session for '{Base.Name}': {refusal}",
@@ -163,18 +348,44 @@ public sealed class BasePool : IDisposable
     private bool ShouldRecycle(SessionWorker w) =>
         _opt.RecycleAfterOperations > 0 && w.OperationCount >= _opt.RecycleAfterOperations;
 
+    // When one session finds the configuration changed, every session opened before that moment is behind it
+    // too (up to 4 share the old config): none of them is handed out again, each is closed as it comes back.
+    private DateTime _staleAtUtc = DateTime.MinValue;
+    private long _staleDrains;
+    public long StaleDrains => Interlocked.Read(ref _staleDrains);
+
+    private bool OpenedBeforeStale(SessionWorker w) => w.OpenedUtc <= _staleAtUtc;
+
+    /// <summary>The base's configuration changed: retire every session opened until now (idle ones at once).</summary>
+    public void MarkStale()
+    {
+        List<SessionWorker> idle;
+        lock (_lock)
+        {
+            _staleAtUtc = DateTime.UtcNow;
+            idle = _idle.ToList();
+            _idle.Clear();
+            foreach (var w in idle) Unregister(w, "recycle");
+        }
+        Interlocked.Increment(ref _staleDrains);
+        foreach (var w in idle) w.Dispose();
+    }
+
     /// <summary>
     /// Connect, retrying only failures classified retryable — in practice the file-base
     /// temp-database sharing violation when several sessions open at once. Deterministic
     /// failures (credentials, missing base, version mismatch) fail on the first attempt.
     /// </summary>
-    private SessionWorker OpenWithRetry(CancellationToken ct)
+    private SessionWorker OpenWithRetry(CancellationToken ct, Action<SessionWorker> stillConnecting)
     {
         const int attempts = 3;
+        bool handedOff = false;
+        void HandOff(SessionWorker w) { handedOff = true; stillConnecting(w); }
         for (int i = 1; ; i++)
         {
-            try { return SessionWorker.Open(_connector, Base, Interlocked.Increment(ref _nextId)); }
-            catch (OneCException oe) when (oe.IsRetryable && i < attempts)
+            try { return SessionWorker.Open(_connector, Base, Interlocked.Increment(ref _nextId), _opt.ConnectWait, HandOff, ct, ConnectForTest); }
+            // A Connect still running is never doubled by a retry (D55).
+            catch (OneCException oe) when (oe.IsRetryable && i < attempts && !handedOff)
             {
                 Interlocked.Increment(ref _connectRetries);
                 if (ct.WaitHandle.WaitOne(250 * i)) ct.ThrowIfCancellationRequested();
@@ -216,31 +427,44 @@ public sealed class BasePool : IDisposable
         }
 
         refusal = _tryTakeBudget(Base);
-        if (refusal is not null) return null;
+        // Logged when the budget starts saying no, not on every renter that hears it again.
+        if (refusal is not null)
+        {
+            if (Interlocked.Exchange(ref _refusing, 1) == 0) PoolLog.Write(Base.Name, "budget_refused", $"reason=\"{refusal}\"");
+            return null;
+        }
+        Volatile.Write(ref _refusing, 0);
+        bool handedOff = false;
+        int live;
+        lock (_lock) live = _all.Count;
+        PoolLog.Write(Base.Name, "connect_start", $"sessions={live}");
+        var sw = Stopwatch.StartNew();
         try
         {
-            var w = OpenWithRetry(ct);
-            lock (_lock) { _all.Add(w); _created++; }
-            Volatile.Write(ref _connectFailures, 0);
+            var w = OpenWithRetry(ct, late => { handedOff = true; StillConnecting(late); });
+            lock (_lock) { _all.Add(w); _created++; _lastConnectMs = w.ConnectMs; live = _all.Count; }
+            ConnectSucceeded();
+            PoolLog.Write(Base.Name, "connect_end", $"session={w.Id} ms={w.ConnectMs} sessions={live}");
             return w;
         }
         catch (Exception ex)
         {
+            // A Connect still running keeps its budget slot; it is given back when that Connect ends (LateConnect).
+            if (handedOff) throw;
+            PoolLog.Write(Base.Name, "connect_failed", $"ms={sw.ElapsedMilliseconds} error={LogText(ex)}");
             _returnBudget();
-            if (ex is OneCException oe)
-            {
-                lock (_lock) { _lastConnectError = oe; _lastConnectFailureUtc = DateTime.UtcNow; }
-                Interlocked.Increment(ref _connectFailures);
-            }
+            if (ex is OneCException oe) ConnectFailed(oe);
             throw;
         }
         finally
         {
-            // Connected or failed, the session's real cost is now in the working set (or
-            // nowhere) — drop the up-front reservation either way.
-            _connected(Base);
+            // Connected or failed, the session's real cost is now in the working set (or nowhere) — drop the up-front
+            // reservation. A Connect handed off to the background still costs it: LateConnect drops it when it ends.
+            if (!handedOff) _connected(Base);
         }
     }
+
+    private int _refusing;
 
     public void Return(SessionWorker w)
     {
@@ -254,10 +478,11 @@ public sealed class BasePool : IDisposable
     /// </summary>
     private void Park(SessionWorker w)
     {
+        if (w.IsAbandoned) { Abandon(w); return; }
         bool drop;
         lock (_lock)
         {
-            drop = _disposed || w.IsBroken || ShouldRecycle(w);
+            drop = _disposed || w.IsBroken || ShouldRecycle(w) || OpenedBeforeStale(w);
             if (drop) Unregister(w, w.IsBroken ? null : "recycle");
             else
             {
@@ -290,6 +515,7 @@ public sealed class BasePool : IDisposable
             default: _retired++; break;       // "idle"
         }
         _returnBudget();
+        PoolLog.Write(Base.Name, "session_closed", $"session={w.Id} reason={reason ?? "broken"} sessions={_all.Count}");
     }
 
     /// <summary>Retires idle sessions older than the timeout. Returns how many went away.</summary>
@@ -303,11 +529,15 @@ public sealed class BasePool : IDisposable
             var ordered = _idle.ToArray();       // newest first
             _idle.Clear();
             int warmKept = 0;
+            // A base slow to open (eco: 245 s on a busy disk) keeps its newest session longer: the next call would pay
+            // that Connect again. Memory pressure can still evict it (RetireOneIdle).
+            bool slowToOpen = _lastConnectMs is { } connectMs && connectMs > _opt.SlowConnect.TotalMilliseconds;
             // Walk newest-first so the survivors are the most recently used ones.
             for (int i = 0; i < ordered.Length; i++)
             {
                 var w = ordered[i];
-                bool stale = nowUtc - w.LastUsedUtc > _opt.IdleTimeout;
+                var timeout = slowToOpen && i == 0 ? _opt.SlowBaseIdleTimeout : _opt.IdleTimeout;
+                bool stale = nowUtc - w.LastUsedUtc > timeout;
                 if (!stale || warmKept < _opt.PerBaseMinWarm) { keep.Push(w); warmKept++; }
                 else doomed.Add(w);
             }
@@ -352,7 +582,7 @@ public sealed class BasePool : IDisposable
 
     public void Dispose()
     {
-        List<SessionWorker> all;
+        List<SessionWorker> all, connecting;
         lock (_lock)
         {
             if (_disposed) return;
@@ -360,8 +590,11 @@ public sealed class BasePool : IDisposable
             all = _all.ToList();
             _all.Clear();
             _idle.Clear();
+            connecting = _connecting.ToList();
         }
         foreach (var w in all) { w.Dispose(); _returnBudget(); }
+        // Hung and connecting sessions give their budget back when their threads end (Abandon / LateConnect).
+        foreach (var c in connecting) c.Dispose();
         _slots.Dispose();
     }
 }
@@ -426,7 +659,7 @@ public sealed class SessionManager : IDisposable
             return _bases.TryGetValue(baseName, out var b)
                 ? b
                 : throw OneCException.Host($"base '{baseName}' is not registered",
-                                           new ErrorContext(baseName, null), "GetBase");
+                                           new ErrorContext(baseName, null), "GetBase", notFound: OneCException.MissingBase);
     }
 
     private BasePool PoolFor(string baseName)
@@ -436,7 +669,7 @@ public sealed class SessionManager : IDisposable
             if (_pools.TryGetValue(baseName, out var p)) return p;
             if (!_bases.TryGetValue(baseName, out var b))
                 throw OneCException.Host($"base '{baseName}' is not registered",
-                                         new ErrorContext(baseName, null), "PoolFor");
+                                         new ErrorContext(baseName, null), "PoolFor", notFound: OneCException.MissingBase);
             p = new BasePool(_connector, b, _opt, TryTakeBudget, ReturnBudget, Connected);
             _pools[baseName] = p;
             return p;
@@ -460,22 +693,23 @@ public sealed class SessionManager : IDisposable
             {
                 int used = Volatile.Read(ref _budgetUsed);
 
-                if (used >= _opt.GlobalMaxSessions)
+                var (maxSessions, maxMb) = Budget;
+                if (used >= maxSessions)
                 {
                     // Full. Reclaim somebody's idle session rather than failing outright: an
                     // idle session for another base must never block live work.
                     if (EvictOneIdleAnywhere(b.Name)) continue;
-                    return $"host session budget exhausted ({_opt.GlobalMaxSessions} sessions)";
+                    return $"host session budget exhausted ({maxSessions} sessions)";
                 }
 
                 long ws = CurrentWorkingSetMb();
                 long pending = Volatile.Read(ref _pendingMb);
-                if (used > 0 && ws + pending + b.EstimatedSessionMb > _opt.MaxWorkingSetMb)
+                if (used > 0 && ws + pending + b.EstimatedSessionMb > maxMb)
                 {
                     if (EvictOneIdleAnywhere(b.Name)) continue;
                     return $"memory budget exhausted (working set {ws} MB + {pending} MB connecting " +
                            $"+ ~{b.EstimatedSessionMb} MB for a {b.Kind} session would pass " +
-                           $"{_opt.MaxWorkingSetMb} MB)";
+                           $"{maxMb} MB)";
                 }
 
                 Interlocked.Increment(ref _budgetUsed);
@@ -486,6 +720,33 @@ public sealed class SessionManager : IDisposable
     }
 
     private void Connected(OneCBase b) => Interlocked.Add(ref _pendingMb, -b.EstimatedSessionMb);
+
+    private int _maxSessions = -1, _maxWorkingSetMb = -1;
+
+    /// <summary>
+    /// The host's session and working-set ceilings: <see cref="PoolOptions"/> until the supervisor moves them (D55 —
+    /// while a base is isolated, the processes of one platform share one budget). Lowering never closes a session in
+    /// use; new ones are refused, and idle ones of other bases evicted, until the host is back under it.
+    /// </summary>
+    public (int Sessions, int WorkingSetMb) Budget
+    {
+        get
+        {
+            int s = Volatile.Read(ref _maxSessions), mb = Volatile.Read(ref _maxWorkingSetMb);
+            return (s < 0 ? _opt.GlobalMaxSessions : s, mb < 0 ? _opt.MaxWorkingSetMb : mb);
+        }
+    }
+
+    public void SetBudget(int sessions, int workingSetMb)
+    {
+        if (sessions < 1) throw new ArgumentOutOfRangeException(nameof(sessions), "at least one session");
+        if (workingSetMb < 1) throw new ArgumentOutOfRangeException(nameof(workingSetMb), "at least 1 MB");
+        lock (_admitLock)
+        {
+            Volatile.Write(ref _maxSessions, sessions);
+            Volatile.Write(ref _maxWorkingSetMb, workingSetMb);
+        }
+    }
 
     private static long CurrentWorkingSetMb()
     {
@@ -512,14 +773,47 @@ public sealed class SessionManager : IDisposable
         return false;
     }
 
-    /// <summary>Borrows a session for one base and guarantees it goes back.</summary>
+    /// <summary>A base's configuration changed under its sessions (they were all retired): drop what was cached from its metadata.</summary>
+    public event Action<string>? BaseStale;
+
+    /// <summary>How often a session asks 1C whether the configuration changed under it (~2 ms a call).</summary>
+    public static readonly TimeSpan StaleCheckEvery = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Borrows a session for one base and guarantees it goes back. A session the base's configuration has moved
+    /// past is never used: checked before the work (at most once a second per session — a write after a pause is
+    /// always checked), and an error that says so (v8srvr…/Config/…) retires every session of the base.
+    /// </summary>
     public T Use<T>(string baseName, Func<SessionContext, T> work, CancellationToken ct = default)
     {
         var pool = PoolFor(baseName);
         var w = pool.Rent(ct);
+        if (w.IsStale(StaleCheckEvery))
+        {
+            w.MarkBroken();
+            pool.Return(w);
+            Stale(pool);
+            w = pool.Rent(ct);                                  // opened after the change
+        }
+        if (HostFaults.TakeHang(baseName) is var hang and > 0)
+        {
+            var real = work;
+            work = c => { Thread.Sleep(hang); return real(c); };
+        }
         try { return w.Execute(work, ct); }
-        catch (OneCException oe) when (oe.IsSessionFatal) { w.MarkBroken(); throw; }
+        catch (OneCException oe) when (oe.IsSessionFatal)
+        {
+            w.MarkBroken();
+            if (oe.IsStaleConfig) Stale(pool);
+            throw;
+        }
         finally { pool.Return(w); }
+    }
+
+    private void Stale(BasePool pool)
+    {
+        pool.MarkStale();
+        try { BaseStale?.Invoke(pool.Base.Name); } catch { /* a listener's failure must not fail the read */ }
     }
 
     public void Use(string baseName, Action<SessionContext> work, CancellationToken ct = default)
@@ -537,6 +831,14 @@ public sealed class SessionManager : IDisposable
     public IReadOnlyList<PoolStats> Stats()
     {
         lock (_lock) return _pools.Values.Select(p => p.Stats()).ToList();
+    }
+
+    /// <summary>D55: calls of the base still inside 1C after their callers gave up (0 when it has no pool yet).</summary>
+    public int HungCalls(string baseName)
+    {
+        BasePool? p;
+        lock (_lock) _pools.TryGetValue(baseName, out p);
+        return p?.Stats().Hung ?? 0;
     }
 
     internal int KillIdleConnectionsForTest(string baseName)

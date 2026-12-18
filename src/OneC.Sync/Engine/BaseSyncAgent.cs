@@ -15,15 +15,45 @@ namespace OneC.Sync.Engine;
 
 /// <summary>One base's configuration, as the engine runs it.</summary>
 /// <param name="LogDir">Its event-log directory; null = no readable feed (Fallback).</param>
-public sealed record BasePlan(string BaseId, bool IsFile, string? LogDir, string ConnectionId, IReadOnlyList<TablePlan> Tables);
+/// <param name="FullHistory">The first copy of every table takes its whole history (<see cref="HistoryWindow"/>).</param>
+public sealed record BasePlan(string BaseId, bool IsFile, string? LogDir, string ConnectionId, IReadOnlyList<TablePlan> Tables,
+                              bool FullHistory = false);
 
 public sealed record EngineOptions
 {
     /// <summary>D-1: a developer override for controlled tests only; never a user setting.</summary>
     public bool AllowWithOldConnector { get; init; }
     public TimeSpan PresenceCheckEvery { get; init; } = TimeSpan.FromMinutes(5);
-    public TimeSpan FallbackEvery { get; init; } = TimeSpan.FromMinutes(15);
+    /// <summary>
+    /// A base with no readable event log checks this often (recent documents + changed catalogs; the full rotation
+    /// keeps its 15 minutes). 4 min, not 5: idle sessions retire after 5, so a 5-min turn paid a cold connect each time.
+    /// </summary>
+    public TimeSpan FallbackEvery { get; init; } = TimeSpan.FromMinutes(4);
+    /// <summary>An event log unreadable this long sends its base to Fallback until it can be read again.</summary>
+    public TimeSpan FeedLostAfter { get; init; } = TimeSpan.FromMinutes(3);
+    /// <summary>After a read of the log failed, the next try.</summary>
+    public TimeSpan LogRetryEvery { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>Tables 1C refused to read are tried again this often (a fixed configuration, a right granted).</summary>
+    public TimeSpan RefusedRetryEvery { get; init; } = TimeSpan.FromHours(1);
     public SnapshotOptions Snapshot { get; init; } = new();
+}
+
+/// <summary>
+/// The answer to a <see cref="SyncEngineHost.PullAsync"/>: <see cref="Rows"/> uploaded per table on success, or
+/// <see cref="Error"/> — <see cref="Retryable"/> when trying again later can succeed (the target or 1C did not answer).
+/// </summary>
+public sealed record PullResult(IReadOnlyDictionary<string, long>? Rows, string? Error = null, bool Retryable = false);
+
+/// <summary>A pull waiting for its base's next activation (sync.pull).</summary>
+/// <param name="tables">Tables to read again in full; null = the base's normal run.</param>
+public sealed class PullRequest(IReadOnlyList<string>? tables)
+{
+    public IReadOnlyList<string>? Tables { get; } = tables;
+    /// <summary>Rows uploaded so far, per table (a read stopped at a page boundary goes on from its checkpoint).</summary>
+    internal readonly Dictionary<string, long> Rows = new(StringComparer.Ordinal);
+    internal readonly HashSet<string> Started = new(StringComparer.Ordinal);
+    internal readonly HashSet<string> Read = new(StringComparer.Ordinal);
+    internal readonly TaskCompletionSource<PullResult> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
 
 /// <summary>
@@ -36,45 +66,126 @@ public sealed record EngineOptions
 public sealed class BaseSyncAgent : IBaseAgent
 {
     private readonly SyncDb _db;
-    private readonly BasePlan _plan;
+    private BasePlan _plan;                                  // its history windows decided on the first activation
+    private bool _windowsDecided;
     private readonly IBackendSyncTarget _target;
     private readonly IOneCReader _reader;
     private readonly UploadGate _gate;
     private readonly EngineOptions _options;
-    private readonly EventLogReader _log = new();
+    private readonly EventLogReader _log;
+    private readonly FeedService _feed;
+    private readonly TableMap _map;
+    private readonly Func<bool> _feedLost;
     private DateTimeOffset _presenceCheckedAt = DateTimeOffset.MinValue;
+    private bool _settled;
 
-    public BaseSyncAgent(SyncDb db, BasePlan plan, IBackendSyncTarget target, IOneCReader reader, UploadGate gate, EngineOptions options)
+    /// <param name="log">The log reader (shared by all bases); null = local files.</param>
+    /// <param name="feedLost">True once the base's log has been unreadable for <see cref="EngineOptions.FeedLostAfter"/>.</param>
+    public BaseSyncAgent(SyncDb db, BasePlan plan, IBackendSyncTarget target, IOneCReader reader, UploadGate gate, EngineOptions options,
+                         EventLogReader? log = null, Func<bool>? feedLost = null)
     {
         _db = db; _plan = plan; _target = target; _reader = reader; _gate = gate; _options = options;
+        _log = log ?? new EventLogReader();
+        _feed = new FeedService(db, _log, new SyncBudgets());
+        _map = new TableMap(plan.Tables);
+        _feedLost = feedLost ?? (() => false);
     }
 
     public string? LastError { get; private set; }
 
+    private readonly List<PullRequest> _pulls = new();
+
+    /// <summary>A pull for the next activation (any thread); the scheduler must be told the base is urgent.</summary>
+    public void Enqueue(PullRequest p) { lock (_pulls) _pulls.Add(p); }
+
+    /// <summary>Its caller stopped waiting (deadline): no later activation works on it.</summary>
+    public void Forget(PullRequest p) { lock (_pulls) _pulls.Remove(p); }
+
+    private void Settle(PullRequest p, PullResult r)
+    {
+        Forget(p);
+        p.Done.TrySetResult(r);
+    }
+
+    /// <summary>The snapshot run id a forced table read uses: never the first copy's (1), and below it, so the base's
+    /// table status keeps showing the first copy's progress.</summary>
+    public const long PullRunId = 0;
+
+    private bool FeedReadable => _plan.LogDir is not null && !_feedLost();
+
+    /// <summary>
+    /// The log grew: read it first, and stop right there when it held nothing for the configured tables —
+    /// sign-ins, jobs and other tables' changes are most of a busy log, and must not cost a cloud call or
+    /// a 1C session. Only after one complete activation (bindings, coverage and names are settled then).
+    /// </summary>
+    private bool OnlyNoise(BaseActivation a)
+    {
+        if (!_settled || !a.FeedGrew || !FeedReadable || Mode() != SyncModes.Incremental) return false;
+        try { _feed.Drain(_plan.BaseId, _plan.LogDir!, _map, a.Stop); }
+        catch (Exception e) when (LogUnavailable(e)) { return false; }                 // the full pass below deals with it
+        return Mode() == SyncModes.Incremental && _db.Read(tx => tx.CountDeadLetters(_plan.BaseId)) == 0 &&
+               !(new DbDemand(_db).Get(_plan.BaseId, _db.Now) is { } d && d.DueAt <= _db.Now);
+    }
+
+    private static bool LogUnavailable(Exception e) => e is IOException or UnauthorizedAccessException;
+
     public async Task RunAsync(BaseActivation a)
     {
+        // Pulls queued before this activation are served by it; a later one waits for the next (its caller urges the base again).
+        List<PullRequest> pulls;
+        lock (_pulls) pulls = _pulls.ToList();
+        Uploader? sent = null;
+        PullResult? failed = null;                                 // how this activation ended, for a pull still waiting
+        bool finished = false;
         try
         {
             EnsureBase();
-            if (!await PresenceAllowsAsync(a.Stop)) return;
+            if (pulls.Count == 0 && OnlyNoise(a)) return;
+            if (!await PresenceAllowsAsync(a.Stop))
+            {
+                bool paused = Mode() == SyncModes.Paused;
+                failed = new PullResult(null, paused ? ModeReason() : LastError, !paused);
+                return;
+            }
+            if (!_windowsDecided)
+            {
+                // In the base's own activation, not at engine start: asking 1C can take a while on a file base.
+                _plan = await HistoryWindow.ResolveAsync(_db, _reader, _plan, DateTime.Today, a.Stop);
+                _windowsDecided = true;
+            }
             var caps = await _target.GetCapabilitiesAsync(a.Stop);
             var config = await _target.GetSyncConfigAsync(_plan.ConnectionId, a.Stop);
             var router = new OrgRouter(config);
             if (router.MultiOrg) OrgRouter.Validate(config, _plan.Tables);
             var parts = BuildParts(caps, router);
+            sent = parts.Uploader;
+            if (pulls.Count > 0 && Mode() == SyncModes.Paused)
+                failed = new PullResult(null, "sync of this base is paused: " + ModeReason());
+            else await PullTablesAsync(a, caps, router, pulls);
             await CatchUpNewlyBoundAsync(router, a);
             await FlushCoverageAsync(router, a.Stop);
             await SeedShownAsync(a.Stop);
 
-            string mode = Recovery.StartMode(_db, _plan.BaseId, _plan.LogDir is not null);
+            // Refused tables are due another try: back through the first copy, which skips everything already done.
+            _db.Write(tx =>
+            {
+                if (tx.GetMeta(RefusedRetryKey(_plan.BaseId)) is not { } due || SyncDb.ParseIso(due) > tx.Now ||
+                    tx.GetBase(_plan.BaseId) is not { Mode: SyncModes.Incremental or SyncModes.Fallback }) return;
+                tx.DeleteMeta(RefusedRetryKey(_plan.BaseId));
+                tx.SetMode(_plan.BaseId, SyncModes.Snapshot, "trying again the table(s) 1C refused");
+            });
+            string mode = Recovery.StartMode(_db, _plan.BaseId, FeedReadable);
             switch (mode)
             {
+                case SyncModes.Incremental:
+                    SetMode(SyncModes.Incremental, "following the event log");
+                    break;
                 case SyncModes.Paused:
                     return;
                 case SyncModes.Snapshot:
                     await SnapshotAsync(a, parts, router);
                     break;
-                case SyncModes.Recovery when _plan.LogDir is not null:
+                case SyncModes.Recovery when FeedReadable:
                 {
                     // Out of Fallback now that the log is readable (StartMode): Recovery commits the cursor.
                     _db.Write(tx =>
@@ -85,7 +196,7 @@ public sealed class BaseSyncAgent : IBaseAgent
                     // A first copy the reset interrupted goes on with the tables it had not reached:
                     // the verify pass follows catalogs and documents, not registers (found by the S15 test).
                     bool unfinished = _plan.Tables.Any(t => _db.Read(tx => tx.GetMeta(SnapshotDoneKey(_plan.BaseId, t.Table))) is null);
-                    await parts.Recovery.RecoverAsync(_plan.BaseId, _plan.Tables, _plan.LogDir, _log, a.Stop,
+                    await parts.Recovery.RecoverAsync(_plan.BaseId, _plan.Tables, _plan.LogDir!, _log, a.Stop,
                                                       unfinished ? SyncModes.Snapshot : SyncModes.Incremental);
                     break;
                 }
@@ -98,26 +209,53 @@ public sealed class BaseSyncAgent : IBaseAgent
                     }
                     break;
             }
+            // A log that cannot be read right now must not hold back work already queued: do that work, and
+            // look at the log again shortly (the cursor has not moved, so nothing is lost).
+            string? logError = null;
             if (Mode() is SyncModes.Incremental && _plan.LogDir is not null)
-                parts.Feed.Drain(_plan.BaseId, _plan.LogDir, parts.Map, a.Stop);
+                try { _feed.Drain(_plan.BaseId, _plan.LogDir, _map, a.Stop); }
+                catch (Exception e) when (LogUnavailable(e)) { logError = "event log: " + e.Message; }
             if (Mode() is SyncModes.Incremental or SyncModes.Fallback)
             {
                 new DeadLetterService(_db).RetryDue(_plan.BaseId);
                 await parts.Executor.RunAsync(a);
             }
-            LastError = null;
-            _db.Write(tx => { tx.DeleteMeta(BackoffKey(_plan.BaseId)); tx.DeleteMeta(FailuresKey(_plan.BaseId)); });
+            LastError = logError ?? ParkedSummary();
+            _settled = logError is null && Mode() is SyncModes.Incremental;
+            _db.Write(tx =>
+            {
+                tx.DeleteMeta(FailuresKey(_plan.BaseId));
+                tx.DeleteMeta(TerminalKey(_plan.BaseId));
+                if (logError is null) tx.DeleteMeta(BackoffKey(_plan.BaseId));
+                else tx.SetMeta(BackoffKey(_plan.BaseId), SyncDb.Iso(tx.Now + _options.LogRetryEvery));
+            });
+            finished = true;
         }
         catch (OperationCanceledException) when (a.Stop.IsCancellationRequested) { }
         catch (SyncPausedException p) when (p.Outcome is Outcome.Auth or Outcome.Gone)
         {
             SetMode(SyncModes.Paused, p.Outcome == Outcome.Auth ? "auth: sign in again" : "the cloud connection is being deleted");
             LastError = p.Message;
+            failed = new PullResult(null, p.Message);
         }
         catch (RoutingConfigException e)
         {
             SetMode(SyncModes.Paused, "config: " + e.Message);
             LastError = e.Message;
+            failed = new PullResult(null, LastError);
+        }
+        catch (OneCTerminalException e)
+        {
+            // Wrong 1C version, login or licence: no retry fixes it, so not every few minutes (the old Connector's
+            // wrong-version base respawned every 2 s and took the adapter down, 9b4220c). One try per
+            // TerminalRetryEvery picks up a fix (1C installed, password changed) without a restart.
+            LastError = $"1C refuses this base ({e.Category}): {e.Message}";
+            failed = new PullResult(null, LastError);
+            _db.Write(tx =>
+            {
+                tx.SetMeta(BackoffKey(_plan.BaseId), SyncDb.Iso(tx.Now + TerminalRetryEvery));
+                tx.SetMeta(TerminalKey(_plan.BaseId), e.Category);
+            });
         }
         catch (Exception e)
         {
@@ -125,6 +263,8 @@ public sealed class BaseSyncAgent : IBaseAgent
             // a backoff (5 s doubling to 5 min), not on the next 1 s tick: a backend that is down was
             // asked for its config twice a second per base (2026-10-01 review).
             LastError = $"{e.GetType().Name}: {e.Message}";
+            failed = new PullResult(null, LastError, Retryable: true);
+            _settled = false;
             _db.Write(tx =>
             {
                 int n = int.TryParse(tx.GetMeta(FailuresKey(_plan.BaseId)), out int f) ? f + 1 : 1;
@@ -133,7 +273,63 @@ public sealed class BaseSyncAgent : IBaseAgent
                 tx.SetMeta(BackoffKey(_plan.BaseId), SyncDb.Iso(tx.Now + wait));
             });
         }
+        finally
+        {
+            // A whole-base pull counts what this run uploaded; it is answered once a run finished, or failed with it.
+            // Stopped (fairness, shutdown): it stays queued and the next activation goes on.
+            foreach (var p in pulls.Where(p => p.Tables is null))
+                foreach (var (table, n) in sent?.RowsByTable ?? new Dictionary<string, long>())
+                    p.Rows[table] = p.Rows.GetValueOrDefault(table) + n;
+            foreach (var p in pulls.Where(p => !p.Done.Task.IsCompleted))
+                if (failed is not null) Settle(p, failed);
+                else if (finished && p.Tables is null) Settle(p, new PullResult(new Dictionary<string, long>(p.Rows, StringComparer.Ordinal)));
+        }
     }
+
+    /// <summary>
+    /// sync.pull: every table of these pulls is read again in full through the first copy's own reader (its own run
+    /// id, so the first copy's checkpoints stay), uploaded as a snapshot uploads it, its versions stored. Stopped or
+    /// short of a session: the pull stays queued and the next activation goes on from the checkpoint. A table 1C does
+    /// not have or refuses fails that pull (not retried: the same table fails again).
+    /// </summary>
+    private async Task PullTablesAsync(BaseActivation a, TargetCapabilities caps, IPartitioner router, List<PullRequest> pulls)
+    {
+        SnapshotRunner? runner = null;
+        foreach (var p in pulls.Where(p => p.Tables is not null))
+        {
+            foreach (var name in p.Tables!)
+            {
+                if (p.Read.Contains(name)) continue;
+                if (_plan.Tables.FirstOrDefault(x => x.Table == name) is not { } t)
+                {
+                    Settle(p, new PullResult(null, $"{name} is not synced for this base"));
+                    break;
+                }
+                if (p.Started.Add(name)) _db.Write(tx => tx.DeleteSlices(_plan.BaseId, name, PullRunId));
+                runner ??= new SnapshotRunner(_db, _reader, new Uploader(_target, _gate), _gate, caps, router, _options.Snapshot);
+                SnapshotResult r;
+                try { r = await runner.RunTableAsync(a, t, PullRunId); }
+                catch (OneCMetadataMissingException e)
+                {
+                    Settle(p, new PullResult(null, $"{name}: not in this 1C base ({e.Message})"));
+                    break;
+                }
+                catch (OneCTableRefusedException e)
+                {
+                    Settle(p, new PullResult(null, $"{name}: 1C refuses to read it ({e.Message})"));
+                    break;
+                }
+                p.Rows[name] = p.Rows.GetValueOrDefault(name) + r.RowsAccepted;
+                if (r.Outcome != SnapshotOutcome.Complete) return;
+                _db.Write(tx => tx.DeleteSlices(_plan.BaseId, name, PullRunId));
+                p.Read.Add(name);
+            }
+            if (!p.Done.Task.IsCompleted && p.Tables!.All(p.Read.Contains))
+                Settle(p, new PullResult(new Dictionary<string, long>(p.Rows, StringComparer.Ordinal)));
+        }
+    }
+
+    private string? ModeReason() => _db.Read(tx => tx.GetBase(_plan.BaseId))?.ModeReason;
 
     /// <summary>While organisations wait for a binding, the base is activated this often to re-read its bindings.</summary>
     public static readonly TimeSpan UnmappedCheckEvery = TimeSpan.FromMinutes(5);
@@ -173,11 +369,19 @@ public sealed class BaseSyncAgent : IBaseAgent
 
     /// <summary>A base whose last activation failed is not due before this time (<see cref="DbDemand"/>).</summary>
     public static string BackoffKey(string baseId) => "base_backoff_until:" + baseId;
+
+    /// <summary>Why 1C refuses the base (version | auth | license) while it waits for a fix; cleared by the next good run.</summary>
+    public static string TerminalKey(string baseId) => "base_terminal:" + baseId;
+    public static readonly TimeSpan TerminalRetryEvery = TimeSpan.FromMinutes(30);
     private static string FailuresKey(string baseId) => "base_failures:" + baseId;
 
     public static string FallbackDueKey(string baseId) => "fallback_due:" + baseId;
     public static string SnapshotDoneKey(string baseId, string table) => $"snapshot_done:{baseId}:{table}";
     public static string MissingTableKey(string baseId, string table) => $"table_missing:{baseId}:{table}";
+
+    /// <summary>A table 1C refused to read, with 1C's words; the base's next try of all of them is <see cref="RefusedRetryKey"/>.</summary>
+    public static string RefusedTableKey(string baseId, string table) => $"table_refused:{baseId}:{table}";
+    public static string RefusedRetryKey(string baseId) => "refused_retry_at:" + baseId;
 
     public static string CoveragePendingKey(string baseId, string table) => $"coverage_pending:{baseId}:{table}";
 
@@ -192,8 +396,39 @@ public sealed class BaseSyncAgent : IBaseAgent
 
     private IEnumerable<string> CoveragePartitions(TablePlan t, IPartitioner router) => t.IsMovement ? router.All : new[] { router.Shared };
 
-    private static TableCoverage FinalCoverage(TablePlan t) =>
-        t.From is { } from ? new TableCoverage(t.Table, from, false) : new TableCoverage(t.Table, null, true);
+    /// <summary>
+    /// The table's reach once copied — or still "loading" while a document the copy stepped over (parked, A3) is not
+    /// in the cloud yet and was parked less than <see cref="ParkedHoldsCoverage"/> ago: coverage that says "complete"
+    /// with a hole in it invites a duplicate. After that the reach is reported anyway and the base's status names
+    /// the parked documents, so one bad document cannot hold a whole table "loading" forever.
+    /// </summary>
+    private TableCoverage FinalCoverage(TablePlan t)
+    {
+        if (FreshParked(t).Count > 0) return TableCoverage.Loading(t.Table);
+        return t.From is { } from ? new TableCoverage(t.Table, from, false) : new TableCoverage(t.Table, null, true);
+    }
+
+    public static readonly TimeSpan ParkedHoldsCoverage = TimeSpan.FromHours(24);
+
+    /// <summary>Parked documents not in the cloud yet, said in the base's status; null when there are none.</summary>
+    private string? ParkedSummary()
+    {
+        string prefix = $"parked:{_plan.BaseId}:";
+        var open = _db.Read(tx => tx.MetaWithPrefix(prefix)
+            .Select(m => m.Key[prefix.Length..])
+            .Select(rest => (Table: rest[..rest.LastIndexOf(':')], Key: rest[(rest.LastIndexOf(':') + 1)..]))
+            .Where(x => tx.GetVersion(_plan.BaseId, x.Table, x.Key) is null).ToList());
+        return open.Count == 0 ? null
+            : $"{open.Count} document(s) could not be read in time even alone; they are retried on their own: " +
+              string.Join(", ", open.Take(5).Select(x => $"{x.Table} {x.Key}")) + (open.Count > 5 ? ", …" : "");
+    }
+
+    /// <summary>Parked documents of the table that are still not stored and were parked less than a day ago.</summary>
+    private List<string> FreshParked(TablePlan t) => _db.Read(tx =>
+        tx.MetaWithPrefix(Snapshot.SnapshotRunner.ParkedPrefix(_plan.BaseId, t.Table))
+          .Where(m => tx.GetVersion(_plan.BaseId, t.Table, m.Key[Snapshot.SnapshotRunner.ParkedPrefix(_plan.BaseId, t.Table).Length..]) is null &&
+                      tx.Now - SyncDb.ParseIso(m.Value.Split('|')[0]) < ParkedHoldsCoverage)
+          .Select(m => m.Key[Snapshot.SnapshotRunner.ParkedPrefix(_plan.BaseId, t.Table).Length..]).ToList());
 
     private async Task ReportCoverageAsync(TablePlan t, TableCoverage c, IPartitioner router, CancellationToken ct)
     {
@@ -267,12 +502,14 @@ public sealed class BaseSyncAgent : IBaseAgent
 
     private async Task SnapshotAsync(BaseActivation a, Parts parts, IPartitioner router)
     {
-        if (_plan.LogDir is not null) parts.Feed.Handshake(_plan.BaseId, _plan.LogDir);
+        if (_plan.LogDir is not null) _feed.Handshake(_plan.BaseId, _plan.LogDir);
         // Reference data first (documents refer to it), then documents, then registers.
         foreach (var t in _plan.Tables.OrderBy(t => t.Family switch { Families.Catalog or Families.Chart => 0, Families.Document => 1, _ => 2 }))
         {
             if (Mode() != SyncModes.Snapshot) return;                              // paused (or recovering) meanwhile: stop after this table
             if (_db.Read(tx => tx.GetMeta(SnapshotDoneKey(_plan.BaseId, t.Table))) is not null) continue;
+            if (_db.Read(tx => tx.GetMeta(RefusedTableKey(_plan.BaseId, t.Table)) is not null &&
+                               tx.GetMeta(RefusedRetryKey(_plan.BaseId)) is { } due && SyncDb.ParseIso(due) > tx.Now)) continue;
             // Stored before the first row: a half-copied table must never read as "whole history".
             if (Covered(t)) await ReportCoverageAsync(t, TableCoverage.Loading(t.Table), router, a.Stop);
             SnapshotResult r;
@@ -289,24 +526,37 @@ public sealed class BaseSyncAgent : IBaseAgent
                 });
                 continue;
             }
+            catch (OneCTableRefusedException e)
+            {
+                // One table 1C cannot read must not keep the other forty from following changes. Its coverage
+                // stays "loading", so nobody takes its absence for "not in 1C"; it is tried again later.
+                _db.Write(tx =>
+                {
+                    tx.SetMeta(RefusedTableKey(_plan.BaseId, t.Table), e.Message);
+                    tx.SetMeta(RefusedRetryKey(_plan.BaseId), SyncDb.Iso(tx.Now + _options.RefusedRetryEvery));
+                });
+                continue;
+            }
             if (r.Outcome != SnapshotOutcome.Complete) return;                     // stopped or no session: resume next activation
             _db.Write(tx =>
             {
+                tx.DeleteMeta(RefusedTableKey(_plan.BaseId, t.Table));
                 tx.SetMeta(SnapshotDoneKey(_plan.BaseId, t.Table), SyncDb.Iso(tx.Now));
                 if (t.Family == Families.Catalog) tx.SetMeta(CanonicalMapper.ShownSeededKey(_plan.BaseId, t.Table), SyncDb.Iso(tx.Now));
                 if (Covered(t)) tx.SetMeta(CoveragePendingKey(_plan.BaseId, t.Table), SyncDb.Iso(tx.Now));
             });
             if (Covered(t))
             {
-                await ReportCoverageAsync(t, FinalCoverage(t), router, a.Stop);   // a failure leaves it pending: next activation sends it
+                var reach = FinalCoverage(t);                                      // reads the db: never inside a write
+                await ReportCoverageAsync(t, reach, router, a.Stop);   // a failure leaves it pending: next activation sends it
                 _db.Write(tx =>
                 {
                     tx.DeleteMeta(CoveragePendingKey(_plan.BaseId, t.Table));
-                    tx.SetMeta(CoverageSentKey(_plan.BaseId, t.Table), Describe(FinalCoverage(t)));
+                    tx.SetMeta(CoverageSentKey(_plan.BaseId, t.Table), Describe(reach));
                 });
             }
             // §11: drain the feed between tables so the cursor keeps up with the log during a long first sync.
-            if (_plan.LogDir is not null) parts.Feed.Drain(_plan.BaseId, _plan.LogDir, parts.Map, a.Stop);
+            if (_plan.LogDir is not null) _feed.Drain(_plan.BaseId, _plan.LogDir, _map, a.Stop);
             // A reset or restore seen by that drain: Recovery takes over (its verify pass also covers
             // the tables not copied yet); never overwrite it with "snapshot complete".
             if (Mode() == SyncModes.Recovery) return;
@@ -319,7 +569,7 @@ public sealed class BaseSyncAgent : IBaseAgent
         _db.Write(tx =>
         {
             if (tx.GetBase(_plan.BaseId) is { Mode: SyncModes.Snapshot } &&
-                _plan.Tables.All(x => tx.GetMeta(SnapshotDoneKey(_plan.BaseId, x.Table)) is not null))
+                _plan.Tables.All(x => tx.GetMeta(SnapshotDoneKey(_plan.BaseId, x.Table)) is not null || tx.GetMeta(RefusedTableKey(_plan.BaseId, x.Table)) is not null))
                 tx.SetMode(_plan.BaseId, _plan.LogDir is null ? SyncModes.Fallback : SyncModes.Incremental,
                            _plan.LogDir is null ? "snapshot complete; no readable event log" : "snapshot complete");
         });
@@ -343,7 +593,7 @@ public sealed class BaseSyncAgent : IBaseAgent
         return false;
     }
 
-    private sealed record Parts(FeedService Feed, TableMap Map, SnapshotRunner Snapshot, WorkExecutor Executor, Recovery Recovery);
+    private sealed record Parts(SnapshotRunner Snapshot, WorkExecutor Executor, Recovery Recovery, Uploader Uploader);
 
     private Parts BuildParts(TargetCapabilities caps, IPartitioner router)
     {
@@ -358,11 +608,11 @@ public sealed class BaseSyncAgent : IBaseAgent
             [WorkKinds.DeleteObject] = deletes,
             [WorkKinds.SyncRecorder] = recorder,
             [WorkKinds.RefreshRegister] = new RefreshRegisterHandler(_db, _reader, _target, up, tables, router),
+            [WorkKinds.FollowRename] = new FollowRenameHandler(_reader, tables),
             [WorkKinds.ApprovedDelete] = new ApprovedDeleteHandler(_db, _target, tables, router, recorder.ClearAsync)
         });
-        return new Parts(new FeedService(_db, _log, new SyncBudgets()), new TableMap(_plan.Tables),
-                         new SnapshotRunner(_db, _reader, up, _gate, caps, router, _options.Snapshot), executor,
-                         new Recovery(_db, new VerifyRunner(_db, _reader)));
+        return new Parts(new SnapshotRunner(_db, _reader, up, _gate, caps, router, _options.Snapshot), executor,
+                         new Recovery(_db, new VerifyRunner(_db, _reader)), up);
     }
 
     private void EnsureBase()
@@ -383,7 +633,8 @@ public sealed class BaseSyncAgent : IBaseAgent
 }
 
 /// <summary>The scheduler's view of a base's durable state (§14): what is due, and how urgent.</summary>
-public sealed class DbDemand(SyncDb db) : IBaseDemand
+/// <param name="feedLost">The base's log has been unreadable too long: it needs Fallback's timed passes now.</param>
+public sealed class DbDemand(SyncDb db, Func<string, bool>? feedLost = null) : IBaseDemand
 {
     public BaseDemand? Get(string baseId, DateTimeOffset now)
     {
@@ -398,6 +649,7 @@ public sealed class DbDemand(SyncDb db) : IBaseDemand
             case null or SyncModes.Snapshot: return new BaseDemand(SyncPriority.Snapshot, now);
             case SyncModes.Recovery: return new BaseDemand(SyncPriority.Recovery, now);
         }
+        if (b!.Mode == SyncModes.Incremental && feedLost?.Invoke(baseId) == true) return new BaseDemand(SyncPriority.Fallback, now);
         var next = db.Read(tx => tx.NextWorkAt(baseId));
         if (b!.Mode == SyncModes.Fallback)
         {
@@ -411,6 +663,7 @@ public sealed class DbDemand(SyncDb db) : IBaseDemand
             var check = db.Read(tx => tx.GetMeta(BaseSyncAgent.UnmappedCheckKey(baseId))) is { } c ? SyncDb.ParseIso(c) : now;
             if (next is null || check < next) next = check;
         }
+        if (db.Read(tx => tx.GetMeta(BaseSyncAgent.RefusedRetryKey(baseId))) is { } again && SyncDb.ParseIso(again) is var at2 && (next is null || at2 < next)) next = at2;
         if (next is null) return null;
         int top = db.Read(tx => tx.PeekWork(baseId, 1)).FirstOrDefault()?.Priority ?? ItemPriority.Document;
         return new BaseDemand(top == ItemPriority.Destructive ? SyncPriority.Destructive : SyncPriority.Incremental, next.Value);

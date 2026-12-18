@@ -51,6 +51,46 @@ internal static class QueryKit
         return scope.Track(Dispatch.Call(manager, "ПолучитьСсылку", ctx.Error, uuid), "Ссылка");
     }
 
+    /// <summary>
+    /// A filter parameter as 1C takes it: a <see cref="RefFilter"/> becomes its reference (or an array of them), an
+    /// <see cref="EnumFilter"/> an array of its enum values — a name the enum does not have is left out, as the old
+    /// adapter did (an array left empty matches nothing, it never drops the filter). Anything else is passed as is.
+    /// </summary>
+    public static object? FilterValue(SessionContext ctx, ComScope scope, object? value)
+    {
+        switch (value)
+        {
+            case RefFilter { List: { } guids } r:
+            {
+                var manager = Manager(ctx, scope, r.Managers, r.Name);
+                var array = NewArray(ctx, scope);
+                foreach (var g in guids)
+                {
+                    using var one = new ComScope();
+                    Add(ctx, array, RefFrom(ctx, one, manager, g));
+                }
+                return array;
+            }
+            case RefFilter r:
+                return RefByGuid(ctx, scope, r.Managers, r.Name, r.Guid);
+            case EnumFilter e:
+            {
+                var manager = Manager(ctx, scope, "Перечисления", e.Enum);
+                var array = NewArray(ctx, scope);
+                foreach (var name in e.Values)
+                {
+                    if (name.Length > 0 && !Dispatch.HasMember(manager, name)) continue;
+                    using var one = new ComScope();
+                    var v = one.Track(name.Length == 0 ? Dispatch.Call(manager, "ПустаяСсылка", ctx.Error) : Dispatch.Get(manager, name, ctx.Error), name);
+                    Add(ctx, array, v);
+                }
+                return array;
+            }
+            default:
+                return value;
+        }
+    }
+
     /// <summary>A 1C array (NewObject) — a CLR array does not marshal into a query parameter.</summary>
     public static object NewArray(SessionContext ctx, ComScope scope) =>
         scope.Track(Dispatch.Call(ctx.Connection, "NewObject", ctx.Error, "Массив"), "Массив");
@@ -86,6 +126,13 @@ internal static class QueryKit
     public static T Healing<T>(string baseName, Func<T> read)
     {
         try { return read(); }
+        catch (OneCException e) when (e.IsStaleConfig)
+        {
+            // The session was behind a dynamic configuration update; the pool has retired every session of the
+            // base, so one more try runs on a fresh one. Reads only — a write is never repeated here.
+            SchemaCache.Forget(baseName);
+            return read();
+        }
         catch (OneCException e) when (e.Layer == OneCLayer.Runtime)
         {
             SchemaCache.Forget(baseName);
@@ -111,9 +158,36 @@ internal static class TabularSections
     /// Every section present, empty ones as [] — the old by-id / batch document shape
     /// (main.os:8413). Otherwise a section key exists only when it has rows — the list shape.
     /// </param>
+    /// <summary>
+    /// Cells (lines × columns) of each document's tabular sections, by lower-case GUID, from ONE query over every
+    /// section — counted before any line is rendered, so a page can be sized by what it will cost. Documents
+    /// without lines are absent.
+    /// </summary>
+    public static Dictionary<string, long> CellsPerDocument(SessionContext ctx, ComScope scope, string table,
+                                                           IReadOnlyList<TabularShape> sections, object pageRefs)
+    {
+        var cells = new Dictionary<string, long>(StringComparer.Ordinal);
+        if (sections.Count == 0) return cells;
+        string sql = string.Join(" ОБЪЕДИНИТЬ ВСЕ ", sections.Select((ts, i) =>
+            $"ВЫБРАТЬ Т.Ссылка КАК r, {i} КАК s, КОЛИЧЕСТВО(*) КАК n ИЗ {table}.{ts.Name} КАК Т ГДЕ Т.Ссылка В (&refs) СГРУППИРОВАТЬ ПО Т.Ссылка"));
+        var query = QueryKit.NewQuery(ctx, scope, sql);
+        QueryKit.SetParameter(ctx, query, "refs", pageRefs);
+        var cursor = QueryKit.Execute(ctx, scope, query);
+        while (cursor.CallBool("Следующий", ctx.Error))
+        {
+            using var row = new ComScope();
+            var owner = row.Track(cursor.Get("r", ctx.Error), "Ссылка");
+            if (OneCValue.RefGuid(owner, ctx) is not { } id) continue;
+            int s = Convert.ToInt32(cursor.Get("s", ctx.Error));
+            long n = Convert.ToInt64(cursor.Get("n", ctx.Error));
+            cells[id] = cells.GetValueOrDefault(id) + n * (sections[s].Attributes.Count + 1);
+        }
+        return cells;
+    }
+
     public static void Load(SessionContext ctx, string table, IReadOnlyList<TabularShape> sections, object pageRefs,
                             IReadOnlyDictionary<string, Dictionary<string, object?>> byId, bool includeEmpty,
-                            CancellationToken ct, RefBatch? batch = null)
+                            CancellationToken ct, RefBatch? batch = null, bool refObjects = false)
     {
         if (includeEmpty && sections.Count > 0)
             foreach (var element in byId.Values)
@@ -141,7 +215,7 @@ internal static class TabularSections
                     ["lineNumber"] = LegacyValue.Scalar(cursor.Get("ln", ctx.Error))
                 };
                 for (int i = 0; i < ts.Attributes.Count; i++)
-                    line[ts.Attributes[i].Name] = LegacyValue.Read(cursor, "a" + i, ts.Attributes[i], ctx, batch);
+                    line[ts.Attributes[i].Name] = LegacyValue.Read(cursor, "a" + i, ts.Attributes[i], ctx, batch, refObjects);
 
                 if (element.GetValueOrDefault("tabularSections") is not Dictionary<string, object?> all)
                     element["tabularSections"] = all = new Dictionary<string, object?>(StringComparer.Ordinal);

@@ -95,6 +95,9 @@ public sealed class EdgeClient : IDisposable
 
     public Task<JsonArray> SyncStatus(CancellationToken ct = default) => GetArray("/v1/sync", ct);
 
+    /// <summary>C8: the engine re-reads its sync config in place (hosts untouched). Throws on 404 (no such route or no sync) / 500.</summary>
+    public Task<JsonObject> SyncReload(CancellationToken ct = default) => PostObject("/v1/sync/reload", ct);
+
     /// <summary>Every table of the base's 1C configuration the sync engine can copy (cached by the host).</summary>
     public async Task<JsonArray> OneCTables(string baseName, CancellationToken ct = default) =>
         (await GetObject($"/v1/bases/{Uri.EscapeDataString(baseName)}/tables", ct))["tables"] as JsonArray ?? new JsonArray();

@@ -26,6 +26,9 @@ public sealed class HostProcess : IDisposable
     private NamedPipeClientStream? _pipe;
     private long _nextId;
 
+    /// <summary>Running and "ready", but nothing can reach it any more: only a restart helps.</summary>
+    public bool PipeBroken => State == HostState.Ready && _pipe is { IsConnected: false };
+
     public HostAssignment Assignment { get; }
     public string Key => Assignment.Key;
     public string PipeName { get; }
@@ -35,6 +38,42 @@ public sealed class HostProcess : IDisposable
     public DateTime StartedUtc { get; private set; }
     public string? LastError { get; private set; }
     public int? ExitCode { get; private set; }
+
+    /// <summary>A pool event the host wrote to stderr as a <c>POOL …</c> line (connects, hung calls, retirements).</summary>
+    public Action<string>? PoolEvent { get; set; }
+
+    /// <summary>The ceilings this host runs under: what it was started with, then what <see cref="SetBudget"/> moved them to.</summary>
+    public (int Sessions, int WorkingSetMb) Budget { get; private set; }
+
+    /// <summary>D55: moves the host's ceilings at run time. False (budget unchanged) when the host refused or did not answer.</summary>
+    public bool SetBudget(int sessions, int workingSetMb)
+    {
+        var r = Send(Ops.Budget, args: new JsonObject { ["maxSessions"] = sessions, ["maxWorkingSetMb"] = workingSetMb },
+                     deadlineMs: 5_000);
+        if (!r.Ok) return false;
+        Budget = (sessions, workingSetMb);
+        return true;
+    }
+
+    /// <summary>
+    /// D4: the host reported a host-fatal COM error and waits for its recycle; D55: it was retired by an isolation and
+    /// its routes moved to new processes. New requests are answered Busy (retryable, nothing started) while the ones
+    /// already inside finish; then the supervisor stops it.
+    /// </summary>
+    public bool Draining => Volatile.Read(ref _draining) == 1;
+    private int _draining;
+    public string? DrainReason { get; private set; }
+
+    /// <summary>Requests sent and not yet answered.</summary>
+    public int InFlight => _pending.Count;
+
+    /// <summary>Starts draining; false when it already was.</summary>
+    public bool BeginDrain(string why)
+    {
+        if (Interlocked.Exchange(ref _draining, 1) == 1) return false;
+        DrainReason = why;
+        return true;
+    }
 
     public HostProcess(HostAssignment assignment)
     {
@@ -60,6 +99,7 @@ public sealed class HostProcess : IDisposable
         psi.ArgumentList.Add("--pipe");
         psi.ArgumentList.Add(PipeName);
 
+        Budget = (globalMaxSessions, maxWorkingSetMb);
         _proc = Process.Start(psi) ?? throw new InvalidOperationException("host did not start");
         _proc.EnableRaisingEvents = true;
         _proc.Exited += (_, _) => OnExited();
@@ -69,7 +109,11 @@ public sealed class HostProcess : IDisposable
         new Thread(() =>
         {
             string? l;
-            while ((l = _proc.StandardError.ReadLine()) is not null) LastError = l;
+            while ((l = _proc.StandardError.ReadLine()) is not null)
+            {
+                if (l.StartsWith("POOL ", StringComparison.Ordinal)) PoolEvent?.Invoke(l[5..]);
+                else LastError = l;
+            }
         }) { IsBackground = true, Name = $"host-err-{Key}" }.Start();
 
         // Credentials go over stdin once, never to disk, never over the pipe.
@@ -111,8 +155,12 @@ public sealed class HostProcess : IDisposable
     {
         long id = Interlocked.Increment(ref _nextId);
         var req = new IpcRequest { Id = id, Op = op, Base = baseName, Args = args, DeadlineMs = deadlineMs };
+        if (Draining)
+            return IpcResponse.Failure(id, IpcError.Of(Layers.Busy,
+                $"host {Key} is being replaced ({DrainReason}); nothing was started — try again shortly",
+                retryable: true), 0);
         if (_pipe is not { IsConnected: true } || State != HostState.Ready)
-            return IpcResponse.Failure(id, IpcError.Of(Layers.Transport, $"host {Key} is {State}", retryable: true), 0);
+            return IpcResponse.Failure(id, IpcError.Of(Layers.Transport, State == HostState.Ready ? $"host {Key}: its pipe is broken" : $"host {Key} is {State}", retryable: true), 0);
 
         var tcs = new TaskCompletionSource<IpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;

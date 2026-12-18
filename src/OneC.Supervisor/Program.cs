@@ -43,6 +43,9 @@ public static class Program
             Console.WriteLine($"created local backend/1c record {id}");
             return 0;
         }
+        if (mode == "sync-plan" && basesFile is not null && Arg(argv, "sync-config") is { } planConfig)
+            return await SyncPlan.Run(JsonSerializer.Deserialize<List<OneCBase>>(File.ReadAllText(basesFile))!,
+                                      new SupervisorOptions { HostExe = Arg(argv, "host") ?? DefaultHostExe() }, planConfig, Arg(argv, "from"));
         if (mode == "sync-verify" && basesFile is not null && Arg(argv, "sync-config") is { } verifyConfig)
             return await SyncVerify.Run(JsonSerializer.Deserialize<List<OneCBase>>(File.ReadAllText(basesFile))!,
                                         new SupervisorOptions { HostExe = Arg(argv, "host") ?? DefaultHostExe() }, verifyConfig, Arg(argv, "report"));
@@ -62,7 +65,11 @@ public static class Program
             bases = bases.Select(b => b.IsFile ? b with { PlatformVersion = fv } : b).ToList();
 
         int port = int.TryParse(Arg(argv, "port"), out int p) ? p : 55990;
-        var opt = new SupervisorOptions { HostExe = Arg(argv, "host") ?? DefaultHostExe() };
+        var budget = MachineBudget.ForThisMachine(Arg(argv, "sync-config") is { } sc ? JsonNode.Parse(File.ReadAllText(sc))?["budgets"] as JsonObject : null);
+        var opt = new SupervisorOptions
+        {
+            HostExe = Arg(argv, "host") ?? DefaultHostExe(), HostGlobalMaxSessions = budget.HostSessions, HostMaxWorkingSetMb = budget.HostWorkingSetMb
+        };
         return mode == "run"
             ? await Run(bases, opt, port, Arg(argv, "token"), Arg(argv, "sync-config"))
             : await Verify(bases, opt, port, Arg(argv, "doc") ?? "ПоступлениеТоваровУслуг");
@@ -78,6 +85,14 @@ public static class Program
         // Sync (D42): stub, a loopback backend or the dev target only, until the developer's go (D-2).
         (OneC.Sync.Engine.SyncEngineHost Host, IDisposable Db)? sync = syncConfig is null ? null : await SyncMode.StartAsync(sup, bases, syncConfig);
         edge.Sync = sync?.Host;
+        // C8 hot-apply: the app rewrote the sync config (tables, links, full history, sign-in/out) and the bases are
+        // the same — the engine reloads in place; hosts, their 1C sessions and in-flight writes are untouched.
+        if (syncConfig is not null)
+            edge.Reload = () =>
+            {
+                AppSignals.Reset();                              // a new session may end (or need an update) again
+                return SyncMode.ReloadAsync(sup, bases, syncConfig);
+            };
         await edge.StartAsync();
         // The launching process (the WinUI app) reads the port and token from this line.
         Console.WriteLine(JsonSerializer.Serialize(new { @event = "ready", port = edge.Port, token = edge.Token,
@@ -86,13 +101,9 @@ public static class Program
                                                          unplaceable = sup.Unplaceable.Select(u => new { name = u.Base.Name, reason = u.Reason }) }));
         Console.Out.Flush();
         await Task.Run(() => { while (Console.In.ReadLine() is not null) { } });
-        foreach (var commands in SyncMode.Commands) await commands.DisposeAsync();
-        if (sync is { } s)
-        {
-            await s.Host.StopAsync();
-            s.Host.Dispose();
-            s.Db.Dispose();
-        }
+        edge.Reload = null;
+        // The CURRENT engine (after any reloads): "stopped" posted, its runners, log readers and state db disposed.
+        if (sync is not null) await SyncMode.StopAsync();
         return 0;
     }
 

@@ -44,8 +44,10 @@ fetched live through the connector when missing, then stored again). Draft revie
    never enqueued early. Failure branches allowed (bank fallbacks: drop СчетКонтрагента / create СчетОрганизации
    via catalog step). States: queued, running, done, done_with_warnings, saved_not_posted, partial, failed,
    uncertain, expired, cancelled. `fallbackToDraft` per kind keeps the accountant's draft when posting fails.
-7. **Routing:** explicit per-connection `writePath` flag (old | new), flipped only after a preflight (connector
-   leased recently, metadata rows present, required tables synced). Rollback = flip back + cancel queued.
+7. **Routing:** explicit per-connection `writePath`: `relay` (live, the Tauri Connector's socket) | `native` (this
+   design's command queue; each send live or queued) — both supported, named so on 2026-10-23 (were `old` | `v2`,
+   see `WRITE_V2_CONTRACT.md` §0). Switched only after a preflight (connector leased recently, metadata rows
+   present, required tables synced). Switching back = to `relay` + cancel queued.
    aiba-next gets a NEW function; `write_document_to_1c` and the relay stay as they are. 1UZ bases excluded.
    Queued writes expire (`expiresAt`); fail fast with `connector_offline` when the connection status is stale.
 8. **Authority:** lease/report for v2 commands only by a connector session (JWT `client = "connector"`) with

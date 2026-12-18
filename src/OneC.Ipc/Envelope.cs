@@ -17,6 +17,10 @@ public static class Ops
     public const string Document = "document";
     public const string Register = "register";
     public const string Slices = "slices";
+    /// <summary>Sync: the newest date of a document type or periodic register, before <c>before</c> (future-dated junk left out).</summary>
+    public const string Latest = "latest";
+    /// <summary>Read-only: event subscriptions whose handler module is not compiled for the external connection (breaks COM writes).</summary>
+    public const string ExtConnScan = "extconn.scan";
     /// <summary>Sync:(id, ВерсияДанных) of a catalog/document table — a keyset page or a list of ids.</summary>
     public const string Versions = "versions";
     /// <summary>Sync:chart of accounts rows, the old <c>/api/charts/{name}</c> shape.</summary>
@@ -30,6 +34,8 @@ public static class Ops
     /// <summary>Sync:every catalog, document, chart of accounts and register of the configuration.</summary>
     public const string Tables = "tables";
     public const string Create = "create";
+    /// <summary>Write v2 preflight: every check of <see cref="Create"/> on an object never written: <c>docType, body</c>.</summary>
+    public const string Validate = "validate";
     public const string Update = "update";
     public const string Post = "post";
     public const string Unpost = "unpost";
@@ -46,8 +52,20 @@ public static class Ops
     public const string FindMarker = "findMarker";
     /// <summary>Write v2: write schemas of documents and the members of enums: <c>docTypes?[], enums?[]</c>.</summary>
     public const string WriteMetadata = "writeMetadata";
+    /// <summary>The old adapter's <c>/schema/documents|catalogs/&lt;name&gt;</c> and <c>/enums/&lt;name&gt;</c> answers: <c>kind</c> (document | catalog | enum), <c>name</c> → <c>data</c>.</summary>
+    public const string AdapterSchema = "adapterSchema";
+    /// <summary>Installs or updates the AIBAConnector extension: <c>file, version</c> → <c>was, now, changed</c>; <c>remove: true</c> takes it out. Supervisor only, never a cloud command.</summary>
+    public const string Extension = "extension";
+    /// <summary>One call of the extension's event-log reader: <c>function, args[]</c> → <c>text</c>. Supervisor only.</summary>
+    public const string Logs = "logs";
+    /// <summary>Read-only 1C query (the old adapter's <c>/query</c>): <c>query, strict?</c> → <c>rows</c>.</summary>
+    public const string Query = "query";
     public const string Sweep = "sweep";
     public const string Cancel = "cancel";
+    /// <summary>Dev only (host run with <c>AIBA_HOST_FAULTS=1</c>): the next calls for the base hang: <c>hangMs, count</c>.</summary>
+    public const string Fault = "fault";
+    /// <summary>D55: the supervisor moves the host's ceilings (<c>maxSessions, maxWorkingSetMb</c>) while one platform's budget is split.</summary>
+    public const string Budget = "budget";
 }
 
 /// <summary>Error layers, IPC_CONTRACT.md §4. The first five mirror OneCLayer.</summary>
@@ -76,6 +94,20 @@ public sealed record IpcRequest
 
     public const int DefaultDeadlineMs = 60_000;
     public const int MaxDeadlineMs = 600_000;
+
+    /// <summary>The only pipe envelope version this build speaks (IPC_CONTRACT.md §2). A breaking change bumps it.</summary>
+    public const int SupportedVersion = 1;
+
+    /// <summary>
+    /// Null when the host can serve <paramref name="v"/>. Any other version is refused, never served as v1: a request
+    /// written for another envelope could mean something else, and a write must not guess.
+    /// </summary>
+    public static IpcError? CheckVersion(int v) => v == SupportedVersion
+        ? null
+        : IpcError.Of(Layers.Validation, $"unsupported IPC version {v}: this host speaks v{SupportedVersion}") with
+        {
+            Data = new JsonObject { ["code"] = "unsupported_version", ["supported"] = SupportedVersion }
+        };
 
     public int EffectiveDeadlineMs =>
         Math.Clamp(DeadlineMs ?? DefaultDeadlineMs, 1, MaxDeadlineMs);
@@ -124,6 +156,9 @@ public static class ErrorKinds
 
     /// <summary>The request was understood but cannot be carried out as given (an unresolved reference): 422.</summary>
     public const string Unprocessable = "unprocessable";
+
+    /// <summary>The answer did not fit one pipe frame: ask again for less (a smaller page).</summary>
+    public const string TooLarge = "tooLarge";
 }
 
 public sealed record IpcResponse

@@ -9,7 +9,15 @@ namespace OneC.Sessions;
 /// </summary>
 public sealed record HostAssignment(PlatformInstall Install, List<OneCBase> Bases)
 {
-    public string Key => Install.HostKey;
+    /// <summary>
+    /// D55: set when this host was started for one base that stopped answering in a shared host — the exception,
+    /// never the plan. Its key differs from the shared host's so both can run at once.
+    /// </summary>
+    public string? IsolatedBase { get; init; }
+
+    public string Key => IsolatedBase is null
+        ? Install.HostKey
+        : Install.HostKey + "_iso_" + new string(IsolatedBase.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
 }
 
 /// <summary>
@@ -34,7 +42,21 @@ public static class HostPlan
         // already running — every extra host is another process baseline (DECISIONS D03).
         foreach (var b in all.Where(b => !b.IsFile).Concat(all.Where(b => b.IsFile)))
         {
-            var candidates = PlatformCatalog.Candidates(installs, b.PlatformVersion, b.IsFile);
+            // D5: a version that does not parse (an imported old-connector base stores "" when unpinned) is this
+            // base's problem, never a throw out of Build — that used to fail Supervisor.Start for every base.
+            if (!Version.TryParse(b.PlatformVersion, out _))
+            {
+                bad.Add((b, $"platform version '{b.PlatformVersion}' is not a version like 8.3.27.1859; " +
+                            "connect to the base again so the Connector probes and pins it"));
+                continue;
+            }
+            IReadOnlyList<PlatformInstall> candidates;
+            try { candidates = PlatformCatalog.Candidates(installs, b.PlatformVersion, b.IsFile); }
+            catch (Exception e) when (e is FormatException or ArgumentException or OverflowException)
+            {
+                bad.Add((b, $"cannot match {b.PlatformVersion} against the installed platforms: {e.Message}"));
+                continue;
+            }
             if (candidates.Count == 0)
             {
                 bad.Add((b, b.IsFile

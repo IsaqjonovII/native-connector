@@ -112,6 +112,10 @@ public sealed class Uploader(IBackendSyncTarget target, UploadGate gate)
     /// <summary>v2 only: batches whose reported count differed from the rows sent — a hint, not proof (§18).</summary>
     public long CountMismatches => Interlocked.Read(ref _mismatches);
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _byTable = new(StringComparer.Ordinal);
+    /// <summary>Rows the target took, per table (sync.pull reports them).</summary>
+    public IReadOnlyDictionary<string, long> RowsByTable => _byTable;
+
     public async Task<UploadResult> UploadAsync(string baseId, UploadBatch batch, CancellationToken ct)
     {
         for (int attempt = 1; ; attempt++)
@@ -123,6 +127,7 @@ public sealed class Uploader(IBackendSyncTarget target, UploadGate gate)
             {
                 case Outcome.Ok:
                     Interlocked.Add(ref _rows, batch.Rows.Count);
+                    _byTable.AddOrUpdate(batch.Table, batch.Rows.Count - r.Rejected.Count, (_, n) => n + batch.Rows.Count - r.Rejected.Count);
                     Interlocked.Add(ref _bytes, batch.Rows.Sum(x => (long)x.Json.Length));
                     if (r.ReportedCount is { } n && n != batch.Rows.Count) Interlocked.Increment(ref _mismatches);
                     return r;

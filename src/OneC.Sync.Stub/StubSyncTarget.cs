@@ -21,7 +21,7 @@ public enum StubMode
 /// (partition, table, key), records every call, replays a repeated <c>BatchId</c>, and can be told to
 /// fail, go offline, throttle, or report the connection as deleting. Thread-safe.
 /// </summary>
-public sealed class StubSyncTarget : IBackendSyncTarget, ICoverageTarget
+public sealed class StubSyncTarget : IBackendSyncTarget, ICoverageTarget, IStatusBatchTarget
 {
     private readonly Dictionary<(string Partition, string Table), TableCoverage> _coverage = new();
 
@@ -283,6 +283,22 @@ public sealed class StubSyncTarget : IBackendSyncTarget, ICoverageTarget
             var result = new RecorderSyncResult(Outcome.Ok, false, written, removed);
             Remember(s.BatchId, result);
             return Task.FromResult(result);
+        }
+    }
+
+    /// <summary>Takes heartbeats in one call (<see cref="IStatusBatchTarget"/>); false = a backend without the route.</summary>
+    public bool StatusBatch { get; init; }
+
+    public Task<TargetResult?> ReportStatusesAsync(IReadOnlyList<BaseStatus> all, CancellationToken ct)
+    {
+        if (!StatusBatch) return Task.FromResult<TargetResult?>(null);
+        lock (_gate)
+        {
+            _calls.Add($"statusbatch {all.Count}");
+            if (Precheck("status") is { } f) return Task.FromResult<TargetResult?>(f);
+            foreach (var s in all) _calls.Add($"status {s.ConnectionId} {s.State}");
+            LastStatus = all.LastOrDefault() ?? LastStatus;
+            return Task.FromResult<TargetResult?>(TargetResult.Success);
         }
     }
 

@@ -19,7 +19,7 @@ public sealed record RagentInfo(string Srvinfo, int Regport, string Exe);
 public sealed class LogLocator
 {
     private readonly Func<IReadOnlyList<string>> _ragentCommandLines;
-    private (DateTime At, RagentInfo? Info, string? Error)? _ragent;
+    private (DateTime At, List<RagentInfo> Infos, string? Error)? _ragents;
     public static TimeSpan RagentTtl { get; set; } = TimeSpan.FromMinutes(1);
 
     public LogLocator(Func<IReadOnlyList<string>>? ragentCommandLines = null) =>
@@ -37,7 +37,7 @@ public sealed class LogLocator
         if (!kv.TryGetValue("srvr", out var host) || !kv.TryGetValue("ref", out var name)) return (null, "unsupported_connection_string");
         if (!IsLocalHost(host)) return (null, "not_local");
 
-        var (info, err) = Ragent();
+        var (info, err) = Ragent(ClusterPort(host));
         if (info is null) return (null, err ?? "ragent_not_found");
         string reg = Path.Combine(info.Srvinfo, $"reg_{info.Regport}");
         string list = Path.Combine(reg, "1CV8Clst.lst");
@@ -50,24 +50,39 @@ public sealed class LogLocator
         return Directory.Exists(logDir) ? (logDir, null) : (null, "no_log_dir");
     }
 
-    private (RagentInfo?, string?) Ragent()
+    /// <summary>The cluster port of a <c>Srvr</c> value: <c>host:2541</c> → 2541, no port → 1C's default 1541.</summary>
+    public static int ClusterPort(string host)
     {
-        if (_ragent is { } c && DateTime.UtcNow - c.At < RagentTtl) return (c.Info, c.Error);
-        RagentInfo? info = null; string? error = null;
-        try
+        string h = host.Trim();
+        int colon = h.LastIndexOf(':');
+        return colon > h.LastIndexOf(']') && int.TryParse(h[(colon + 1)..], out int p) ? p : 1541;
+    }
+
+    /// <summary>
+    /// The running server agent of the base's own cluster. Several 1C versions on one machine are several
+    /// agents, each with its own port: the port the base connects to names the right one. Two agents that
+    /// claim the same port stay ambiguous — a guess could tail another cluster's base of the same name.
+    /// </summary>
+    private (RagentInfo?, string?) Ragent(int port)
+    {
+        if (_ragents is not { } c || DateTime.UtcNow - c.At >= RagentTtl)
         {
-            var infos = _ragentCommandLines().Select(ParseRagentCommandLine).OfType<RagentInfo>().Distinct().ToList();
-            // More than one running cluster location: refuse to guess (the wrong one would
-            // tail another cluster's log for a base of the same name).
-            if (infos.Count == 1) info = infos[0];
-            else error = infos.Count == 0 ? "ragent_not_found" : "ragent_ambiguous";
+            try { c = (DateTime.UtcNow, _ragentCommandLines().Select(ParseRagentCommandLine).OfType<RagentInfo>()
+                                         .DistinctBy(i => (i.Srvinfo.TrimEnd('\\').ToLowerInvariant(), i.Regport)).ToList(), null); }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+            {
+                c = (DateTime.UtcNow, new List<RagentInfo>(), "ragent_query_failed");
+            }
+            _ragents = c;
         }
-        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+        if (c.Error is not null) return (null, c.Error);
+        var mine = c.Infos.Where(i => i.Regport == port).ToList();
+        return mine.Count switch
         {
-            error = "ragent_query_failed";
-        }
-        _ragent = (DateTime.UtcNow, info, error);
-        return (info, error);
+            1 => (mine[0], null),
+            0 => (null, c.Infos.Count == 0 ? "ragent_not_found" : "ragent_port_not_found"),
+            _ => (null, "ragent_ambiguous")
+        };
     }
 
     // ---------------- pure parts ----------------
@@ -189,11 +204,15 @@ public sealed class LogLocator
         return !string.IsNullOrEmpty(domain) && h == me + "." + domain;
     }
 
-    /// <summary>Command lines of running <c>ragent.exe</c> services (PowerShell/CIM, as the connector does).</summary>
+    /// <summary>
+    /// Command lines of running <c>ragent.exe</c>: services (readable by any user), plus agents started as
+    /// plain processes (a process of another account has no readable command line and is simply absent).
+    /// </summary>
     private static IReadOnlyList<string> QueryRagentCommandLines()
     {
-        var psi = new ProcessStartInfo("powershell", "-NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_Service | " +
-            "Where-Object { $_.PathName -like '*ragent.exe*' -and $_.State -eq 'Running' } | Select-Object -ExpandProperty PathName)\"")
+        var psi = new ProcessStartInfo("powershell", "-NoProfile -NonInteractive -Command \"" +
+            "Get-CimInstance Win32_Service | Where-Object { $_.PathName -like '*ragent.exe*' -and $_.State -eq 'Running' } | Select-Object -ExpandProperty PathName; " +
+            "Get-CimInstance Win32_Process -Filter \\\"Name='ragent.exe'\\\" | Where-Object { $_.CommandLine } | Select-Object -ExpandProperty CommandLine\"")
         {
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
             StandardOutputEncoding = Encoding.UTF8

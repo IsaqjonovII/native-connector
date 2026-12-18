@@ -1,5 +1,12 @@
 # Write v2 — implementation plan (rev 2, after 2 critic reviews, 2026-10-14)
 
+> **Renamed 2026-10-23** (owner: "that ain't old path … support both … rename the paths"). This plan is the build
+> record and keeps its original words; read them as: base write path `old` = **`relay`** (live, the Tauri Connector's
+> socket — supported, not legacy), `v2` = **`native`** (the command queue served by the native connector; each send
+> `live` or `queue`). "Flip" = the write-path switch, now also in the web «1C yozuvlari» page and the Connector app.
+> Codes: `write_path_old` → `write_path_relay`, `queue_needs_v2` → `queue_needs_native`, `WRITE_PATH_V2` →
+> `WRITE_PATH_NATIVE`. The current contract is `WRITE_V2_CONTRACT.md` §0.
+
 ## Status — built 2026-10-14 (uncommitted, nothing pushed)
 
 | Track | Where (branch / worktree) | Built | Verified |

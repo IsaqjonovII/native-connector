@@ -2,6 +2,13 @@ using System.Globalization;
 
 namespace OneC.Host;
 
+/// <summary>A filter value naming references by GUID, made a 1C value only on the session (<see cref="QueryKit.FilterValue"/>):
+/// one reference of <c>&lt;Managers&gt;.&lt;Name&gt;</c>, or with <see cref="List"/> an array of them (<c>Ссылка В (…)</c>).</summary>
+public sealed record RefFilter(string Managers, string Name, string Guid, IReadOnlyList<string>? List = null);
+
+/// <summary>A filter value naming enum values by name (<c>""</c> = the empty value), a 1C array on the session.</summary>
+public sealed record EnumFilter(string Enum, IReadOnlyList<string> Values);
+
 /// <summary>
 /// The old adapter's document filter rules (ПолучитьДокументы, main.os:7623–7697), turned into
 /// query terms with positional parameters plus the two filters it applied in memory.
@@ -36,6 +43,16 @@ public sealed class DocumentFilters
         foreach (var (key, value) in filters)
         {
             string text = (Text(value) ?? "").Trim();
+            // A reference / enum-list value first: ДоговорКонтрагента={"ref":…} is a reference, not the contract
+            // number post-filter (ЭтоСсылочныйФильтр, main.os:9576).
+            if (RefOrEnum(key, text) is { } typed)
+            {
+                string tf = key switch { "date" => "Дата", "posted" => "Проведен", "deletionMark" => "ПометкаУдаления", "number" => "Номер", _ => key };
+                ReadService.ValidateIdentifier(tf, "filter");
+                f.Terms.Add((typed is EnumFilter ? $"{tf} В (&f{n})" : $"{tf} = &f{n}", "f" + n, typed));
+                n++;
+                continue;
+            }
             switch (key)
             {
                 case "contract_number": f.ContractNumber = NormalizeContract(text); continue;
@@ -106,6 +123,45 @@ public sealed class DocumentFilters
             !ContractDateMatches(row.GetValueOrDefault("ДатаВходящегоДокумента"), ContractDate))
             return false;
         return true;
+    }
+
+    /// <summary>
+    /// ЭтоСсылочныйФильтр / СсылкаИзФильтра (main.os:3616) and ЭтоФильтрСпискаПеречисления / СписокПеречисленияИзФильтра
+    /// (main.os:3670): <c>{"ref":"&lt;guid&gt;","type":"CatalogRef.X"|"DocumentRef.X"|"ChartOfAccountsRef.X"}</c> → a
+    /// <see cref="RefFilter"/>, <c>{"enum":"X","in":["Имя",""]}</c> → an <see cref="EnumFilter"/>; null for any other value.
+    /// A value that looks like one but is malformed is an error, never a silent string compare that matches nothing.
+    /// </summary>
+    internal static object? RefOrEnum(string key, string text)
+    {
+        bool isRef = text.StartsWith('{') && text.Contains("\"ref\"", StringComparison.Ordinal);
+        bool isEnum = text.StartsWith('{') && text.Contains("\"enum\"", StringComparison.Ordinal) && text.Contains("\"in\"", StringComparison.Ordinal);
+        if (!isRef && !isEnum) return null;
+        System.Text.Json.Nodes.JsonObject o;
+        try { o = System.Text.Json.Nodes.JsonNode.Parse(text) as System.Text.Json.Nodes.JsonObject ?? throw new FormatException(); }
+        catch (Exception e) when (e is System.Text.Json.JsonException or FormatException)
+        {
+            throw new ArgumentException($"filter '{key}': {(isRef ? "ref" : "enum")} filter is not a JSON object: {text}");
+        }
+        if (isRef)
+        {
+            string type = (o["type"] as System.Text.Json.Nodes.JsonValue)?.ToString().Trim() ?? "";
+            string guid = (o["ref"] as System.Text.Json.Nodes.JsonValue)?.ToString().Trim() ?? "";
+            string? managers = type.StartsWith("DocumentRef.", StringComparison.Ordinal) ? "Документы"
+                : type.StartsWith("CatalogRef.", StringComparison.Ordinal) ? "Справочники"
+                : type.StartsWith("ChartOfAccountsRef.", StringComparison.Ordinal) ? "ПланыСчетов" : null;
+            if (managers is null)
+                throw new ArgumentException($"filter '{key}': ref filter type '{type}' is not DocumentRef./CatalogRef./ChartOfAccountsRef.");
+            if (!Guid.TryParse(guid, out _)) throw new ArgumentException($"filter '{key}': ref '{guid}' is not a GUID");
+            string name = type[(type.IndexOf('.') + 1)..];
+            ReadService.ValidateIdentifier(name, "filter type");
+            return new RefFilter(managers, name, guid);
+        }
+        string en = (o["enum"] as System.Text.Json.Nodes.JsonValue)?.ToString().Trim() ?? "";
+        if (en.StartsWith("EnumRef.", StringComparison.Ordinal)) en = en["EnumRef.".Length..];
+        ReadService.ValidateIdentifier(en, "filter enum");
+        if (o["in"] is not System.Text.Json.Nodes.JsonArray values)
+            throw new ArgumentException($"filter '{key}': enum filter 'in' must be an array");
+        return new EnumFilter(en, values.Select(v => (v as System.Text.Json.Nodes.JsonValue)?.ToString().Trim() ?? "").ToList());
     }
 
     // ---------------- the old helpers, one to one ----------------
@@ -194,6 +250,7 @@ public sealed class DocumentFilters
         null => "",
         string s => s,
         bool b => b ? "Да" : "Нет",
+        IReadOnlyDictionary<string, object?> refObject => Text(refObject.GetValueOrDefault("name")),   // refs=objects
         IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
         _ => v.ToString()
     };

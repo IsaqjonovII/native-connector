@@ -15,5 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\OneC.Cloud\OneC.Cloud.csproj" />
+    <!-- PlatformCatalog only (reads files and the registry, no COM): the app lists the same 1C installs the engine loads. -->
+    <ProjectReference Include="..\OneC.Interop\OneC.Interop.csproj" />
   </ItemGroup>
 </Project>

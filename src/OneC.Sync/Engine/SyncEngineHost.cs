@@ -1,3 +1,4 @@
+using OneC.EventLog;
 using OneC.Sync.Abstractions;
 using OneC.SyncState;
 using OneC.Sync.Errors;
@@ -19,11 +20,15 @@ public sealed record BaseSyncStatus(string BaseId, string Mode, string? Reason, 
 }
 
 /// <summary>
-/// One configured table, for the base's sync screen. <see cref="State"/>: missing (not in this 1C),
+/// One configured table, for the base's sync screen. <see cref="State"/>: missing (not in this 1C), refused
+/// (1C cannot read it, its words in <see cref="Missing"/>; tried again every hour),
 /// waiting (first copy not started), copying (first copy running), synced.
 /// </summary>
+/// <param name="History">How far back the table goes: <c>all</c>, a date (<c>2025-10-01</c>), or null while not decided yet
+/// (<see cref="HistoryWindow"/>; catalogs and charts are always <c>all</c>).</param>
 public sealed record TableSyncStatus(string Table, string Family, string State, string? Missing,
-                                     long Rows, long CopiedSoFar, long Pending, int Failed, DateTimeOffset? LastSentAt);
+                                     long Rows, long CopiedSoFar, long Pending, int Failed, DateTimeOffset? LastSentAt,
+                                     string? History = null);
 
 /// <summary>
 /// The sync engine as the Supervisor runs it: one <see cref="SyncDb"/>, one global scheduler, one
@@ -40,19 +45,23 @@ public sealed class SyncEngineHost : IDisposable
     private Task? _loop;
 
     public SyncEngineHost(SyncDb db, IBackendSyncTarget target, IOneCReader reader, IEnumerable<BasePlan> bases,
-                          SyncBudgets? budgets = null, EngineOptions? options = null, IFeedStat? stat = null, Func<DateTimeOffset>? clock = null)
+                          SyncBudgets? budgets = null, EngineOptions? options = null, IFeedStat? stat = null, Func<DateTimeOffset>? clock = null,
+                          ILogFiles? logFiles = null)
     {
         _db = db;
         _target = target;
         var b = budgets ?? new SyncBudgets();
         var gate = new UploadGate(b);
         var o = options ?? new EngineOptions();
+        var now = clock ?? (() => DateTimeOffset.UtcNow);
+        var log = new EventLogReader(logFiles);
+        bool FeedLost(string id) => Scheduler.FeedUnreadableSince(id) is { } since && now() - since >= o.FeedLostAfter;
         foreach (var p in bases)
         {
             _plans[p.BaseId] = p;
-            _agents[p.BaseId] = new BaseSyncAgent(db, p, target, reader, gate, o);
+            _agents[p.BaseId] = new BaseSyncAgent(db, p, target, reader, gate, o, log, () => FeedLost(p.BaseId));
         }
-        Scheduler = new SyncScheduler(b, stat ?? new FileFeedStat(), new DbDemand(db), id => _agents[id], clock ?? (() => DateTimeOffset.UtcNow));
+        Scheduler = new SyncScheduler(b, stat ?? new FileFeedStat(), new DbDemand(db, FeedLost), id => _agents[id], now);
         foreach (var p in _plans.Values) Scheduler.AddBase(p.BaseId, p.IsFile, p.LogDir);
         db.Write(tx => tx.ReleaseAllLeases());                                  // left by a process that died (S15)
         db.Write(tx => tx.PruneRuns(TimeSpan.FromDays(30)));                    // run history is bounded (it had no caller, 2026-10-01 review)
@@ -80,6 +89,8 @@ public sealed class SyncEngineHost : IDisposable
 
     public SyncScheduler Scheduler { get; }
     public SyncDb Db => _db;
+    /// <summary>The machine is short of RAM: only changes already seen are synced meanwhile.</summary>
+    public Func<bool>? LowMemory { init => Scheduler.LowMemory = value; }
 
     /// <summary>
     /// Non-null: every base tells the backend this often that this Connector serves it ("active"), and
@@ -105,27 +116,83 @@ public sealed class SyncEngineHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// The base as 1C sees it, for presence (the old Connector's "lazy mode lies": every base reported active, wrong
+    /// password and all — the cloud then routed writes to bases that could not connect). Null: healthy. The supervisor
+    /// fills it from its hosts (host up, connect failures, breaker); null when no one does.
+    /// </summary>
+    public Func<string, (bool Reachable, string? Error)>? Health { get; init; }
+
+    /// <summary>The state to report for a base: why 1C refuses it (version / auth), unreachable, or active.</summary>
+    private (string State, string? Error) StateOf(BasePlan p)
+    {
+        string? error = _agents[p.BaseId].LastError;
+        string? terminal = _db.Read(tx => tx.GetMeta(BaseSyncAgent.TerminalKey(p.BaseId)));
+        if (terminal is "version") return ("paused_version", error);
+        if (terminal is "auth") return ("paused_auth", error);
+        if (terminal is "license") return ("unreachable", error);
+        if (Health?.Invoke(p.BaseId) is { Reachable: false } h) return ("unreachable", h.Error ?? error);
+        return ("active", error);
+    }
+
+    /// <summary>Bases per status call (the module's own cap is 1000).</summary>
+    public const int StatusBatchMax = 500;
+
+    /// <summary>False once the target said it has no batch route: one call per base from then on.</summary>
+    private bool _statusBatch = true;
+
     private async Task ReportStatusAsync(string state, CancellationToken ct)
     {
-        foreach (var p in _plans.Values)
+        // One call for every base when the target takes it (200 bases sent 200 calls a minute).
+        if (_statusBatch && _target is IStatusBatchTarget batch)
         {
             try
             {
-                var r = await _target.ReportStatusAsync(new BaseStatus(p.ConnectionId, state, null, null, _agents[p.BaseId].LastError), ct);
-                if (!r.Ok) Console.Error.WriteLine($"status {p.BaseId}: {r.Outcome} {r.Message}");
+                var all = _plans.Values.Select(p =>
+                {
+                    var (s, error) = state == "active" ? StateOf(p) : (state, _agents[p.BaseId].LastError);
+                    return new BaseStatus(p.ConnectionId, s, null, null, error);
+                }).ToList();
+                foreach (var chunk in all.Chunk(StatusBatchMax))
+                {
+                    var r = await batch.ReportStatusesAsync(chunk, ct);
+                    if (r is null) { _statusBatch = false; break; }
+                    if (!r.Ok) Console.Error.WriteLine($"status batch: {r.Outcome} {r.Message}");
+                }
+                if (_statusBatch) return;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception e) { Console.Error.WriteLine($"status {p.BaseId}: {e.Message}"); }
+            catch (Exception e) { Console.Error.WriteLine($"status batch: {e.Message}"); return; }
         }
+        // In parallel (16 at a time): one by one, 350 bases took 30 s+ per round (old d4886ad), and the backend
+        // demotes a base after 180 s without a report.
+        try
+        {
+            await Parallel.ForEachAsync(_plans.Values, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, async (p, c) =>
+            {
+                try
+                {
+                    var (s, error) = state == "active" ? StateOf(p) : (state, _agents[p.BaseId].LastError);
+                    var r = await _target.ReportStatusAsync(new BaseStatus(p.ConnectionId, s, null, null, error), c);
+                    if (!r.Ok) Console.Error.WriteLine($"status {p.BaseId}: {r.Outcome} {r.Message}");
+                }
+                catch (OperationCanceledException) when (c.IsCancellationRequested) { }
+                catch (Exception e) { Console.Error.WriteLine($"status {p.BaseId}: {e.Message}"); }
+            });
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    public async Task StopAsync()
+    /// <param name="reportStopped">False for a reload (hot-apply): the bases go on at once under the new engine, so
+    /// telling the backend "stopped" would flip every base offline for nothing.</param>
+    public async Task StopAsync(bool reportStopped = true)
     {
         _stop.Cancel();
         if (_loop is not null) await _loop;
         if (_heartbeat is not null)
         {
             await _heartbeat;
+            if (!reportStopped) return;
             using var quick = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await ReportStatusAsync("stopped", quick.Token);                       // offline now, not after the backend's timeout
         }
@@ -167,11 +234,16 @@ public sealed class SyncEngineHost : IDisposable
                 var s = stats.GetValueOrDefault(t.Table);
                 string? missing = tx.GetMeta(BaseSyncAgent.MissingTableKey(baseId, t.Table));
                 bool done = tx.GetMeta(BaseSyncAgent.SnapshotDoneKey(baseId, t.Table)) is not null;
-                string state = missing is not null ? "missing" : done ? "synced" : s?.SnapshotStarted == true ? "copying" : "waiting";
+                string? refused = done ? null : tx.GetMeta(BaseSyncAgent.RefusedTableKey(baseId, t.Table));
+                string state = missing is not null ? "missing" : done ? "synced" : refused is not null ? "refused" : s?.SnapshotStarted == true ? "copying" : "waiting";
+                missing ??= refused;
                 // Movements sent with their recorder are not counted per row: their first copy's count stands in.
                 long rows = s is null ? 0 : s.Rows > 0 ? s.Rows : s.SnapshotRows;
+                string? history = t.From is { } f ? f.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
+                                : t.MonthsBack is null ? "all"
+                                : tx.GetMeta(HistoryWindow.Key(baseId, t.Table)) is { } w ? (w.Length == 0 ? "all" : w) : null;
                 return new TableSyncStatus(t.Table, t.Family, state, missing, rows, s?.SnapshotRows ?? 0,
-                                           s?.Pending ?? 0, s?.Failed ?? 0, s?.LastSentAt);
+                                           s?.Pending ?? 0, s?.Failed ?? 0, s?.LastSentAt, history);
             }).ToList();
         });
     }
@@ -226,6 +298,45 @@ public sealed class SyncEngineHost : IDisposable
             if (tx.GetBase(baseId) is not null) tx.SetMode(baseId, SyncModes.Snapshot, $"rebuild of {table} (confirmed)");
         });
         return (true, $"{table}: cloud rows removed from {partitions.Count} partition(s); the table is read again");
+    }
+
+    /// <summary>How often a waiting pull urges its base again (a run that stopped short or found no free session).</summary>
+    public TimeSpan PullUrgeEvery { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// sync.pull (AIBA's «Sinxronlash»): the base syncs NOW on an urgent slot — never a second run beside one already
+    /// going: a running activation is waited for, then the next one serves the pull. <paramref name="tables"/> (the
+    /// mirror's table names) are read again in full and uploaded; <paramref name="full"/> without tables does that for
+    /// every table; neither = the base's normal run, answered once it finished. Rows uploaded per table on success.
+    /// Cancelling <paramref name="ct"/> (the caller's deadline) or stopping the engine throws
+    /// <see cref="OperationCanceledException"/> and drops the pull.
+    /// </summary>
+    public async Task<PullResult> PullAsync(string baseId, IReadOnlyList<string>? tables, bool full, CancellationToken ct)
+    {
+        if (!_plans.TryGetValue(baseId, out var plan)) return new PullResult(null, $"base {baseId} is not synced by this Connector");
+        List<string>? read = null;
+        if (tables is not null)
+        {
+            read = tables.Select(BackendTableNames.Of).Distinct(StringComparer.Ordinal).ToList();
+            var unknown = read.Where(t => plan.Tables.All(x => x.Table != t)).ToList();
+            if (unknown.Count > 0) return new PullResult(null, $"not synced for base {baseId}: {string.Join(", ", unknown)}");
+        }
+        else if (full) read = plan.Tables.Select(t => t.Table).ToList();
+        var agent = _agents[baseId];
+        var pull = new PullRequest(read);
+        agent.Enqueue(pull);
+        try
+        {
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
+            while (true)
+            {
+                Scheduler.Urgent(baseId);
+                await Task.WhenAny(pull.Done.Task, Task.Delay(PullUrgeEvery, wait.Token));
+                if (pull.Done.Task.IsCompleted) return await pull.Done.Task;
+                wait.Token.ThrowIfCancellationRequested();
+            }
+        }
+        finally { agent.Forget(pull); }
     }
 
     private bool SetMode(string baseId, string mode, string reason, bool pausedByUser)

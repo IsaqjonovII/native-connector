@@ -134,12 +134,43 @@ public sealed class ReferrerSearch(SessionManager sessions)
             return list;
         });
 
+    /// <summary>Attribute names of a tabular section given as <c>Документ.X.Section</c> / <c>Справочник.X.Section</c>.</summary>
+    private static List<string> SectionAttributes(SessionContext ctx, string source)
+    {
+        var p = source.Split('.');
+        using var s = new ComScope();
+        var md = s.Track(Dispatch.Get(ctx.Connection, "Метаданные", ctx.Error), "Метаданные");
+        var meta = MetadataShapes.Find(ctx, s, md, p[0] == "Документ" ? "Документы" : "Справочники", p[1], p[0] == "Документ" ? "document" : "catalog");
+        var sections = s.Track(Dispatch.Get(meta, "ТабличныеЧасти", ctx.Error), "ТабличныеЧасти");
+        var section = s.Track(Dispatch.Get(sections, p[2], ctx.Error), p[2]);
+        var attributes = s.Track(Dispatch.Get(section, "Реквизиты", ctx.Error), "Реквизиты");
+        var names = new List<string>();
+        for (int i = 0, n = Dispatch.CallInt(attributes, "Количество", ctx.Error); i < n; i++)
+        {
+            using var one = new ComScope();
+            names.Add(Dispatch.GetString(one.Track(Dispatch.Call(attributes, "Получить", ctx.Error, i), "Реквизит"), "Имя", ctx.Error)!);
+        }
+        return names;
+    }
+
     /// <summary>Columns of <c>ВЫБРАТЬ *</c> whose value type can be the item's type — no rows are read.</summary>
     private static List<string> Columns(SessionContext ctx, string source, object type)
     {
         using var scope = new ComScope();
-        var q = QueryKit.NewQuery(ctx, scope, $"ВЫБРАТЬ ПЕРВЫЕ 0 * ИЗ {source}");
-        var result = scope.Track(Dispatch.Call(q, "Выполнить", ctx.Error), "РезультатЗапроса");
+        object result;
+        try
+        {
+            result = scope.Track(Dispatch.Call(QueryKit.NewQuery(ctx, scope, $"ВЫБРАТЬ ПЕРВЫЕ 0 * ИЗ {source}"), "Выполнить", ctx.Error), "РезультатЗапроса");
+        }
+        catch (OneCException e) when (e.Layer == OneCLayer.Runtime && source.Count(c => c == '.') == 2)
+        {
+            // A section with an attribute named like a standard one (АктСверкиВзаиморасчетов.ПоДаннымОрганизации
+            // has its own «Ссылка») makes * ambiguous: name its other attributes instead.
+            var attributes = SectionAttributes(ctx, source).Where(a => a is not ("Ссылка" or "НомерСтроки")).ToList();
+            if (attributes.Count == 0) return new List<string>();
+            string named = string.Join(", ", attributes.Select(a => $"{QueryKit.Alias}.{a} КАК {a}"));
+            result = scope.Track(Dispatch.Call(QueryKit.NewQuery(ctx, scope, $"ВЫБРАТЬ ПЕРВЫЕ 0 {named} ИЗ {source} КАК {QueryKit.Alias}"), "Выполнить", ctx.Error), "РезультатЗапроса");
+        }
         var cols = scope.Track(Dispatch.Get(result, "Колонки", ctx.Error), "Колонки");
         int n = Dispatch.CallInt(cols, "Количество", ctx.Error);
         var list = new List<string>();

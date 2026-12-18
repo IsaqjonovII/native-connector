@@ -58,9 +58,10 @@ public sealed record ChangeBatch(List<ChangeEvent> Events, LogCursor? Cursor, bo
 /// are capped per call (a week offline must not pull hundreds of MB in one go); a record
 /// larger than the cap is skipped with a reset rather than stalling forever.
 /// </summary>
-public sealed class EventLogReader
+public sealed class EventLogReader(ILogFiles? files = null)
 {
     public const long DefaultMaxBytes = 8 * 1024 * 1024;
+    private readonly ILogFiles _files = files ?? LocalLogFiles.Instance;
 
     /// <summary>Records dropped because an id stayed unknown after the dictionary re-read (a metric; should stay 0).</summary>
     public long UnknownIds => Interlocked.Read(ref _unknownIds);
@@ -78,12 +79,11 @@ public sealed class EventLogReader
         // never a missed one.
         var rolledBack = new HashSet<string>(StringComparer.Ordinal);
         var dict = Dictionary(logDir);
-        var files = Directory.EnumerateFiles(logDir, "*.lgp").Select(Path.GetFileName).OfType<string>()
-                             .Order(StringComparer.OrdinalIgnoreCase).ToList();
+        var files = _files.Segments(logDir).ToList();
         if (files.Count == 0) return new ChangeBatch(new(), cursor, false, null, false, 0);
 
         string newest = files[^1];
-        LogCursor Tail() => new(dict.InstanceGuid, newest, new FileInfo(Path.Combine(logDir, newest)).Length);
+        LogCursor Tail() => new(dict.InstanceGuid, newest, _files.Read(logDir, newest, 0, 0).Length);
 
         if (cursor is null) return new ChangeBatch(new(), Tail(), false, null, false, 0);
         if (!string.Equals(cursor.LgfGuid, dict.InstanceGuid, StringComparison.OrdinalIgnoreCase))
@@ -101,20 +101,16 @@ public sealed class EventLogReader
         {
             string file = files[idx];
             long offset = idx == start ? cursor.Offset : 0;
-            string path = Path.Combine(logDir, file);
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            long length = fs.Length;
+            var (bytes, length) = _files.Read(logDir, file, offset, (int)Math.Clamp(budget, 0, int.MaxValue));
             if (offset > length)
                 return new ChangeBatch(events, new LogCursor(dict.InstanceGuid, file, length), true, "log_truncated", false, records) { Restored = restored };
             if (offset == length) { pos = new LogCursor(dict.InstanceGuid, file, offset); continue; }
             if (budget <= 0) return new ChangeBatch(events, pos, false, null, true, records) { Restored = restored };
 
-            int toRead = (int)Math.Min(budget, length - offset);
-            var buf = new byte[toRead];
-            fs.Seek(offset, SeekOrigin.Begin);
-            int read = fs.ReadAtLeast(buf, toRead, throwOnEndOfStream: false);
+            int read = bytes.Length;
+            if (read == 0) throw new IOException($"{file}: nothing returned at {offset} of {length}");   // not a record too big: try again later
             budget -= read;
-            string text = ValidPrefix(buf.AsSpan(0, read));
+            string text = ValidPrefix(bytes);
             var (recs, consumed) = LogFormat.ParseRecords(text);
             records += recs.Count;
             foreach (var r in recs)
@@ -171,11 +167,10 @@ public sealed class EventLogReader
     /// </summary>
     private LogDictionary Dictionary(string logDir)
     {
-        string path = Path.Combine(logDir, "1Cv8.lgf");
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        long length = fs.Length;
-        var entry = _dicts.GetValueOrDefault(path);
-        if (entry is not null && HeaderGuid(fs) != entry.Dict.InstanceGuid) entry = null;
+        const string file = "1Cv8.lgf";
+        var (head, length) = _files.Read(logDir, file, 0, 256);
+        var entry = _dicts.GetValueOrDefault(logDir);
+        if (entry is not null && HeaderGuid(head) != entry.Dict.InstanceGuid) entry = null;
         if (entry is not null && entry.Length == length) return entry.Dict;
 
         LogDictionary dict;
@@ -183,22 +178,24 @@ public sealed class EventLogReader
         if (entry is null || length < entry.Length) { dict = new LogDictionary(); from = 0; }
         else { dict = entry.Dict.Copy(); from = entry.ConsumedBytes; }
 
-        var buf = new byte[length - from];
-        fs.Seek(from, SeekOrigin.Begin);
-        int read = fs.ReadAtLeast(buf, buf.Length, throwOnEndOfStream: false);
-        string text = ValidPrefix(buf.AsSpan(0, read));
+        // In pieces: a source may return less than asked (the 1C reader caps every call).
+        var all = new MemoryStream();
+        while (from + all.Length < length)
+        {
+            var part = _files.Read(logDir, file, from + all.Length, (int)Math.Min(length - from - all.Length, int.MaxValue)).Bytes;
+            if (part.Length == 0) break;
+            all.Write(part);
+        }
+        string text = ValidPrefix(all.GetBuffer().AsSpan(0, (int)all.Length));
         int consumed = LogFormat.ParseDictionary(text, dict);
-        _dicts[path] = new DictEntry(length, from + Encoding.UTF8.GetByteCount(text.AsSpan(0, consumed)), dict);
+        _dicts[logDir] = new DictEntry(from + all.Length, from + Encoding.UTF8.GetByteCount(text.AsSpan(0, consumed)), dict);
         return dict;
     }
 
-    private static string HeaderGuid(FileStream fs)
+    private static string HeaderGuid(byte[] head)
     {
-        var head = new byte[Math.Min(256, fs.Length)];
-        fs.Seek(0, SeekOrigin.Begin);
-        int n = fs.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
         var probe = new LogDictionary();
-        LogFormat.ParseDictionary(ValidPrefix(head.AsSpan(0, n)), probe);
+        LogFormat.ParseDictionary(ValidPrefix(head), probe);
         return probe.InstanceGuid;
     }
 }

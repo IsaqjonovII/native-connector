@@ -35,8 +35,17 @@ public sealed class WorkExecutor(SyncDb db, IReadOnlyDictionary<string, IWorkHan
     public Func<int, TimeSpan> Backoff { get; init; } = attempt =>
         TimeSpan.FromSeconds(Math.Min(300, 5 * Math.Pow(2, Math.Min(attempt - 1, 6))) * (0.8 + Random.Shared.NextDouble() * 0.4));
 
+    /// <summary>
+    /// How long an item already running may finish after the scheduler asked the base to yield. Yielding is
+    /// between items: cut in the middle, an item longer than the fairness slice (a rename's referrer search
+    /// on a big base) was started again and cancelled again forever — found by the 200-base run.
+    /// </summary>
+    public TimeSpan ItemGrace { get; init; } = TimeSpan.FromMinutes(5);
+
     public async Task<ExecutorStats> RunAsync(BaseActivation a, int? maxItems = null)
     {
+        using var hard = new CancellationTokenSource();
+        using var _ = a.Stop.Register(() => { try { hard.CancelAfter(ItemGrace); } catch (ObjectDisposedException) { } });
         int parallel = a.IsFile ? 1 : 2, done = 0, skipped = 0, failed = 0, dead = 0, released = 0, total = 0, failedInARow = 0;
         while (!a.Stop.IsCancellationRequested && !a.Leases.ShouldYield(a.BaseId) && (maxItems is null || total < maxItems))
         {
@@ -46,7 +55,7 @@ public sealed class WorkExecutor(SyncDb db, IReadOnlyDictionary<string, IWorkHan
             var claimed = db.Write(tx => tx.ClaimWork(a.BaseId, parallel, Lease));
             if (claimed.Count == 0) break;
             total += claimed.Count;
-            var results = await Task.WhenAll(claimed.Select(i => RunOne(a.BaseId, i, a.Stop)));
+            var results = await Task.WhenAll(claimed.Select(i => RunOne(a.BaseId, i, hard.Token)));
             foreach (var r in results)
                 switch (r)
                 {
@@ -105,6 +114,10 @@ public sealed class WorkExecutor(SyncDb db, IReadOnlyDictionary<string, IWorkHan
         catch (OneCMetadataMissingException m)
         {
             return DeadLetter(item, DeadLetterCategories.MissingConfig, m.Message, manualOnly: true);
+        }
+        catch (OneCTableRefusedException m)
+        {
+            return DeadLetter(item, DeadLetterCategories.TransientExhausted, m.Message, retryIn: TimeSpan.FromHours(1));
         }
         catch (RowMappingException m)
         {

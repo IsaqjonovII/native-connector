@@ -113,6 +113,8 @@ public sealed partial class SyncTx
                                Long(x, 7), x.GetInt64(8), x.GetInt32(9) != 0),
         ("$b", baseId), ("$t", table), ("$r", runId));
 
-    public void DeleteSlices(string baseId, string table) =>
-        Run("DELETE FROM snapshot_slices WHERE base_id=$b AND table_name=$t", ("$b", baseId), ("$t", table));
+    /// <param name="runId">Only this run's slices; null = every run of the table.</param>
+    public void DeleteSlices(string baseId, string table, long? runId = null) =>
+        Run("DELETE FROM snapshot_slices WHERE base_id=$b AND table_name=$t AND ($r IS NULL OR run_id=$r)",
+            ("$b", baseId), ("$t", table), ("$r", runId));
 }

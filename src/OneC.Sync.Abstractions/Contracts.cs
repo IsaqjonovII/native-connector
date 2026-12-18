@@ -68,6 +68,13 @@ public interface ICoverageTarget
 
 public sealed record BaseStatus(string ConnectionId, string State, long? TotalCount, int? Percentage, string? LastError);
 
+/// <summary>A target that takes every base's heartbeat in one call (a 200-base computer sent 200 a minute).</summary>
+public interface IStatusBatchTarget
+{
+    /// <summary>Null: this backend has no batch route — report one by one.</summary>
+    Task<TargetResult?> ReportStatusesAsync(IReadOnlyList<BaseStatus> all, CancellationToken ct);
+}
+
 /// <summary>The canonical outcome classes (§22). Targets map HTTP and their own errors onto these.</summary>
 public enum Outcome
 {

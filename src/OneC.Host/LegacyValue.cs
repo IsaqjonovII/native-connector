@@ -50,8 +50,16 @@ public static class LegacyValue
     /// Reads the columns <see cref="Select"/> produced for the current row. Per-value references
     /// go to <paramref name="batch"/> (a <see cref="DeferredRef"/> until the page is patched).
     /// </summary>
-    public static object? Read(DispatchMemo cursor, string alias, AttributeShape s, SessionContext ctx, RefBatch? batch = null)
+    public static object? Read(DispatchMemo cursor, string alias, AttributeShape s, SessionContext ctx, RefBatch? batch = null,
+                               bool refObjects = false)
     {
+        // refs=objects (main.os:3526): a reference as {id, type, name}; name is the usual rendering (patched with the
+        // page when deferred). An enum-only attribute has no GUID and stays its name.
+        if (refObjects && (s.HasRefTypes || s.PerValue) && s.EnumNames is null)
+        {
+            var shown = Read(cursor, alias, s, ctx, batch);
+            return shown is null ? null : RefWithType(cursor.Get(alias, ctx.Error), s, shown, ctx);
+        }
         // An enum-only attribute: the ordinal names the value; NULL is the empty value.
         if (s.EnumNames is { } names)
         {
@@ -165,6 +173,28 @@ public static class LegacyValue
     }
 
     /// <summary>
+    /// A reference as its GUID (XMLСтрока of УникальныйИдентификатор()), an empty one as null; anything without
+    /// a GUID (a primitive, an enum value) as <see cref="Slow"/>. For a QUERY whose caller needs the reference
+    /// itself — a 1C query cannot select a GUID, and <see cref="Slow"/> gives the name (session thread only).
+    /// </summary>
+    public static object? Guid(object? v, SessionContext ctx)
+    {
+        if (!OneCValue.IsCom(v)) return Scalar(v);
+        var o = v!;
+        if (TryScalar(o, "Пустая", ctx, method: true) is bool empty && empty) return null;
+        using (var s = new ComScope())
+        {
+            var uuid = TryGet(o, "УникальныйИдентификатор", ctx, method: true);
+            if (OneCValue.IsCom(uuid))
+            {
+                s.Add(uuid, "УникальныйИдентификатор");
+                if (Xml(uuid!, ctx) is { Length: > 0 } g) return g;
+            }
+        }
+        return Slow(o, ctx);
+    }
+
+    /// <summary>
     /// ПреобразоватьСсылкуВОбъект (main.os:2960), used where the old code wanted more than a
     /// name but the element could not be read: <c>{ id, type, name }</c>. Over COM,
     /// Строка(ТипЗнч(…)) of a reference is "COMОбъект" in oscript, so that is the type it sent.
@@ -184,6 +214,51 @@ public static class LegacyValue
         string? name = TryScalar(o, "Наименование", ctx) as string;
         if (string.IsNullOrWhiteSpace(name)) name = CodeText(TryScalar(o, "Код", ctx)) ?? name ?? "";
         return new Dictionary<string, object?> { ["id"] = id, ["type"] = "COMОбъект", ["name"] = name };
+    }
+
+    /// <summary>
+    /// The refs=objects form of a reference already rendered as <paramref name="shown"/>: <c>{id, type, name}</c> with type
+    /// = XMLТипЗнч(…).ИмяТипа (<c>CatalogRef.Контрагенты</c>). A single-type attribute's type comes from its shape, with no
+    /// COM call. Anything that is not an object reference (an enum, a UUID, a primitive) stays <paramref name="shown"/>.
+    /// </summary>
+    private static object? RefWithType(object? raw, AttributeShape s, object shown, SessionContext ctx)
+    {
+        if (!OneCValue.IsCom(raw)) return shown;
+        using var scope = new ComScope();
+        scope.Add(raw, "value");
+        string? type = XmlRefType(s.EmptyRefOf);
+        if (type is null)
+        {
+            var x = Dispatch.Call(ctx.Connection, "XMLТипЗнч", ctx.Error, raw);
+            if (OneCValue.IsCom(x))
+            {
+                scope.Add(x, "ТипДанныхXML");
+                type = Dispatch.GetString(x!, "ИмяТипа", ctx.Error);
+            }
+        }
+        if (type is null || !type.Contains("Ref.", StringComparison.Ordinal) || type.StartsWith("EnumRef.", StringComparison.Ordinal)) return shown;
+        string? id = OneCValue.RefGuid(raw!, ctx);
+        if (string.IsNullOrEmpty(id) || id == EmptyGuid) return shown;
+        return new Dictionary<string, object?> { ["id"] = id, ["type"] = type, ["name"] = shown };
+    }
+
+    /// <summary>The XML type name of a metadata full name (<c>Справочник.Валюты</c> → <c>CatalogRef.Валюты</c>); null when
+    /// unknown or null. Pure.</summary>
+    internal static string? XmlRefType(string? fullName)
+    {
+        if (fullName is null) return null;
+        int dot = fullName.IndexOf('.');
+        if (dot <= 0) return null;
+        string? prefix = fullName[..dot] switch
+        {
+            "Справочник" => "CatalogRef.",
+            "Документ" => "DocumentRef.",
+            "ПланСчетов" => "ChartOfAccountsRef.",
+            "ПланВидовХарактеристик" => "ChartOfCharacteristicTypesRef.",
+            "ПланОбмена" => "ExchangePlanRef.",
+            _ => null
+        };
+        return prefix is null ? null : prefix + fullName[(dot + 1)..];
     }
 
     /// <summary>ЗначениеЗаполнено for the scalar kinds these steps can see.</summary>

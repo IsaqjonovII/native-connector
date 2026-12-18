@@ -57,7 +57,12 @@ public sealed class SyncObjectHandler(SyncDb db, IOneCReader reader, Uploader up
         var old = db.Read(tx => tx.GetPartitions(baseId, mapped.Key)).Where(p => p != partition).ToList();
         // The object moved to another organisation: its row in the old partition goes (§9, §21).
         foreach (var p in old) await deletes.DeleteRowAsync(baseId, t, p, mapped.Key, ct);
-        var follow = await RenamedAsync(baseId, t, mapped, ct);
+        // A rename: what shows the name is found by its own, low-priority item — the search can take a minute on a
+        // big base, and the renamed item itself must not wait for it (200 renamed bases: p50 4 min before this).
+        string? before = mapped.Shown is null ? null : db.Read(tx => tx.GetMeta(CanonicalMapper.ShownKey(baseId, t.Table, mapped.Key)));
+        var follow = t.Family == Families.Catalog && before is not null && before != mapped.Shown
+            ? new List<WorkRequest> { new(baseId, WorkKinds.ReferrersOf(t.Table), mapped.Key, WorkFlags.Referrers, ItemPriority.Verify) }
+            : new List<WorkRequest>();
         return new HandlerOutcome(tx =>
         {
             tx.SetVersion(baseId, t.Table, mapped.Key, mapped.DataVersion);
@@ -68,39 +73,42 @@ public sealed class SyncObjectHandler(SyncDb db, IOneCReader reader, Uploader up
         });
     }
 
+}
+
+/// <summary>
+/// <c>follow_rename</c>: a catalog item whose shown name changed. Every synced row that shows it must be read
+/// again, though none of them changed in 1C — rows carry references as names (F-reference-presentation-
+/// staleness: sotuv's order guard and recon match on those names). 1C is asked for exactly the objects and
+/// recorders that reference this GUID (ReferrerSearch), never a table scan in the backend or a rescan of every
+/// document. Documents go as recorder items (their movements show the name too), recorders of other types
+/// likewise, catalogs as forced object items. Its own item, after the renamed item was sent: several renames
+/// of one item between two runs merge into one search.
+/// </summary>
+public sealed class FollowRenameHandler(IOneCReader reader, IReadOnlyDictionary<string, TablePlan> tables) : IWorkHandler
+{
     /// <summary>Most referrers one rename re-reads; more are reported as truncated (they keep the old name until they change).</summary>
     public int MaxReferrers { get; init; } = 50_000;
 
-    /// <summary>
-    /// A catalog item whose shown name changed (a rename): every synced row that shows it must be read
-    /// again, though none of them changed in 1C — rows carry references as names (F-reference-presentation-
-    /// staleness: sotuv's order guard and recon match on those names). 1C is asked for exactly the objects
-    /// and recorders that reference this GUID (ReferrerSearch), never a table scan in the backend or a
-    /// rescan of every document. Documents go as recorder items (their movements show the name too),
-    /// recorders of other types likewise, catalogs as forced object items. An item seen for the first time
-    /// (no stored name: new, or not yet seeded) triggers nothing.
-    /// </summary>
-    private async Task<List<WorkRequest>> RenamedAsync(string baseId, TablePlan t, MappedRow mapped, CancellationToken ct)
+    public async Task<HandlerOutcome> HandleAsync(string baseId, WorkItem item, CancellationToken ct)
     {
-        var follow = new List<WorkRequest>();
-        if (t.Family != Families.Catalog || mapped.Shown is not { } shown) return follow;
-        string? before = db.Read(tx => tx.GetMeta(CanonicalMapper.ShownKey(baseId, t.Table, mapped.Key)));
-        if (before is null || before == shown) return follow;
-        var found = await reader.ReferrersAsync(baseId, t, mapped.Key, tables.Values.ToList(), ct);
+        string table = item.Table.EndsWith("#referrers", StringComparison.Ordinal) ? item.Table[..^"#referrers".Length] : item.Table;
+        var t = tables.GetValueOrDefault(table) ?? throw new OneCMetadataMissingException($"table {table} is not configured");
+        var found = await reader.ReferrersAsync(baseId, t, item.ObjectKey, tables.Values.ToList(), ct);
         if (found.Truncated)
-            Console.Error.WriteLine($"sync {baseId}: rename of {t.Table}/{mapped.Key} — more than {found.Hits.Count} referrers; the rest keep the old name until they change");
-        foreach (var (table, id) in found.Hits.Distinct())
+            Console.Error.WriteLine($"sync {baseId}: rename of {t.Table}/{item.ObjectKey} — more than {found.Hits.Count} referrers; the rest keep the old name until they change");
+        var follow = new List<WorkRequest>();
+        foreach (var (hit, id) in found.Hits.Distinct())
         {
-            if (table == t.Table && id == mapped.Key) continue;
-            var plan = tables.GetValueOrDefault(table);
-            bool recorder = table == EventCoalescer.UnknownRecorderTable || plan?.Family == Families.Document;
+            if (hit == t.Table && id == item.ObjectKey) continue;
+            var plan = tables.GetValueOrDefault(hit);
+            bool recorder = hit == EventCoalescer.UnknownRecorderTable || plan?.Family == Families.Document;
             if (!recorder && plan is null) continue;
-            follow.Add(new WorkRequest(baseId, table, id,
+            follow.Add(new WorkRequest(baseId, hit, id,
                 recorder ? WorkFlags.Changed | WorkFlags.Movements : WorkFlags.Changed | WorkFlags.Force,
                 recorder ? ItemPriority.Document : ItemPriority.Catalog));
             if (follow.Count >= MaxReferrers) break;
         }
-        return follow;
+        return new HandlerOutcome(tx => { foreach (var w in follow) tx.UpsertWork(w); }, Skipped: follow.Count == 0);
     }
 }
 

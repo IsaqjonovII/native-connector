@@ -13,34 +13,46 @@ public sealed record InfobaseCardModel(
     Pill HereKind, string HereTitle, string HereDetail,
     RowCommand? Primary, IReadOnlyList<RowCommand> Menu)
 {
-    /// <summary>Opens the base's sync screen: a link under the sync column. Null: no link.</summary>
+    /// <summary>Opens the base's sync screen: the «Sync details» button. Null: no button.</summary>
     public RowCommand? SyncOpen { get; init; }
+
+    /// <summary>A line that needs the reader (amber), with its one action as a link. Null: no line.</summary>
+    public string? Callout { get; init; }
+    public RowCommand? CalloutAction { get; init; }
 }
 
 /// <summary>
-/// One infobase of the chosen company, as a card: who it is (name, 1C base, software), how far its
-/// sync is (words, rows, a bar while it runs), whether this computer has it, and what to do next.
-/// A company has a handful of infobases, each with a few states — a card reads that at a glance,
-/// where a wide table of five columns left an empty sheet. Updated in place: <see cref="Update"/>
-/// rewrites only text and colours, so polling never re-creates it.
+/// One infobase of the chosen company, as a two-line card: line 1 is the name with its two states as
+/// pills (sync, and 1C on this computer) and the buttons; line 2 is where the base is and the sync facts;
+/// an amber line under them says what the reader must do, when there is something. Everything sits next
+/// to the name — nothing is pushed to the far edge of a wide window (the card is capped at
+/// <see cref="CardMaxWidth"/> and kept to the left, under the page title). Updated in place:
+/// <see cref="Update"/> rewrites only text and colours, so polling never re-creates it.
 /// </summary>
 public sealed class InfobaseCard : Grid
 {
+    public const double CardMaxWidth = 1080;
+
     private readonly FontIcon _icon = new() { Glyph = "", FontSize = 18 };
     private readonly Border _iconTile;
     private readonly TextBlock _name = Text(16, bold: true);
-    private readonly TextBlock _meta = Text(14);
-    private readonly TextBlock _syncTitle = Text(14, bold: true);
-    private readonly TextBlock _syncDetail = Text(14);
-    private readonly ProgressBar _progress = new() { Minimum = 0, Maximum = 100, Margin = new Thickness(0, 6, 0, 0) };
-    private readonly HyperlinkButton _syncOpen = new() { Padding = new Thickness(0, 2, 0, 0), FontSize = 14, Visibility = Visibility.Collapsed };
-    private readonly TextBlock _hereTitle = Text(14, bold: true);
-    private readonly TextBlock _hereDetail = Text(14);
-    // Fixed width, right-aligned: cards with and without a main button keep their columns in line.
+    private readonly Border _syncPill = new();
+    private readonly TextBlock _syncTitle = Text(12, bold: true);
+    private readonly Border _herePill = new();
+    private readonly TextBlock _hereTitle = Text(12, bold: true);
+    private readonly TextBlock _meta = Text(13);
+    private readonly TextBlock _syncDetail = Text(13);
+    private readonly TextBlock _hereDetail = Text(13);
+    private readonly ProgressBar _progress = new() { Minimum = 0, Maximum = 100, Width = 140, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Border _callout = new() { CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 7, 10, 8), Margin = new Thickness(0, 6, 0, 0) };
+    private readonly TextBlock _calloutText = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    private readonly HyperlinkButton _calloutLink = new()
+    {
+        Padding = new Thickness(0), FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center
+    };
     private readonly StackPanel _actions = new()
     {
-        Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center,
-        HorizontalAlignment = HorizontalAlignment.Right
+        Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Right
     };
     private InfobaseCardModel? _model;
 
@@ -52,34 +64,68 @@ public sealed class InfobaseCard : Grid
         CornerRadius = new CornerRadius(8);
         BorderThickness = new Thickness(1);
         Padding = new Thickness(16, 14, 12, 14);
+        MaxWidth = CardMaxWidth;
+        HorizontalAlignment = HorizontalAlignment.Left;
+        ColumnSpacing = 14;
+        RowSpacing = 4;
+        foreach (var w in new[] { GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto })
+            ColumnDefinitions.Add(new ColumnDefinition { Width = w });
+        for (int r = 0; r < 3; r++) RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         _iconTile = new Border
         {
-            Width = 40, Height = 40, CornerRadius = new CornerRadius(8), VerticalAlignment = VerticalAlignment.Center,
-            Child = _icon
+            Width = 40, Height = 40, CornerRadius = new CornerRadius(8), VerticalAlignment = VerticalAlignment.Top, Child = _icon
         };
-        var who = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = { _name, _meta } };
-        var sync = new StackPanel { Spacing = 2, Width = 260, VerticalAlignment = VerticalAlignment.Center, Children = { _syncTitle, _syncDetail, _progress, _syncOpen } };
-        _syncOpen.Click += (_, _) => _model?.SyncOpen?.Run();
-        var here = new StackPanel { Spacing = 2, Width = 210, VerticalAlignment = VerticalAlignment.Center, Children = { _hereTitle, _hereDetail } };
+        MakePill(_syncPill, _syncTitle);
+        MakePill(_herePill, _hereTitle);
+        // Line 1: the name and its two states. Line 2: where it is and the sync facts.
+        var head = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center,
+            Children = { _name, _syncPill, _herePill }
+        };
+        var facts = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 16, VerticalAlignment = VerticalAlignment.Center,
+            Children = { _meta, _syncDetail, _progress, _hereDetail }
+        };
+        _calloutLink.Click += (_, _) => _model?.CalloutAction?.Run();
+        _callout.Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _calloutText, _calloutLink } };
 
-        var g = new Grid { ColumnSpacing = 16 };
-        foreach (var w in new[] { GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto, new GridLength(160) })
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = w });
-        Place(g, _iconTile, 0);
-        Place(g, who, 1);
-        Place(g, sync, 2);
-        Place(g, here, 3);
-        Place(g, _actions, 4);
-        Children.Add(g);
+        Place(_iconTile, 0, 0, rowSpan: 2);
+        Place(head, 0, 1);
+        Place(facts, 1, 1);
+        Place(_actions, 0, 2, rowSpan: 2);
+        Place(_callout, 2, 1, columnSpan: 2);
 
         ActualThemeChanged += (_, _) => { if (_model is { } m) Paint(m); };
     }
 
-    private static void Place(Grid g, FrameworkElement e, int column)
+    private void Place(FrameworkElement e, int row, int column, int rowSpan = 1, int columnSpan = 1)
     {
+        Grid.SetRow(e, row);
         Grid.SetColumn(e, column);
-        g.Children.Add(e);
+        Grid.SetRowSpan(e, rowSpan);
+        Grid.SetColumnSpan(e, columnSpan);
+        Children.Add(e);
+    }
+
+    /// <summary>
+    /// The page's width up to <see cref="CardMaxWidth"/>, kept left: «Left» alone shrinks the card to its
+    /// content (buttons crowd the name), «Stretch» with a MaxWidth centres it on a wide window.
+    /// </summary>
+    protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size availableSize)
+    {
+        double w = Math.Min(availableSize.Width, CardMaxWidth);
+        var desired = base.MeasureOverride(new Windows.Foundation.Size(w, availableSize.Height));
+        return new Windows.Foundation.Size(double.IsInfinity(w) ? desired.Width : w, desired.Height);
+    }
+
+    private static void MakePill(Border b, TextBlock t)
+    {
+        b.CornerRadius = new CornerRadius(12);
+        b.VerticalAlignment = VerticalAlignment.Center;
+        b.Child = t;
     }
 
     private static TextBlock Text(double size, bool bold = false) => new()
@@ -91,20 +137,24 @@ public sealed class InfobaseCard : Grid
 
     public void Update(InfobaseCardModel m)
     {
-        bool actionsChanged = _model is null || _model.Primary?.Label != m.Primary?.Label ||
+        bool actionsChanged = _model is null || _model.Primary?.Label != m.Primary?.Label || _model.SyncOpen?.Label != m.SyncOpen?.Label ||
                               !_model.Menu.Select(x => x.Label).SequenceEqual(m.Menu.Select(x => x.Label));
         _model = m;
         Set(_name, m.Name);
         Set(_meta, m.Meta);
         Set(_syncDetail, m.SyncDetail);
-        Set(_hereDetail, m.HereDetail);
+        // "on this computer" only repeats the 1C pill; any other detail (where it is instead) is news.
+        Set(_hereDetail, m.HereDetail == "on this computer" ? "" : m.HereDetail);
+        _hereDetail.Visibility = _hereDetail.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         _progress.Visibility = m.Progress is null ? Visibility.Collapsed : Visibility.Visible;
         if (m.Progress is { } p) _progress.Value = p;
-        _syncOpen.Visibility = m.SyncOpen is null ? Visibility.Collapsed : Visibility.Visible;
-        if (m.SyncOpen is { } open && !Equals(_syncOpen.Content, open.Label))
+        _callout.Visibility = m.Callout is null ? Visibility.Collapsed : Visibility.Visible;
+        _calloutText.Text = m.Callout ?? "";
+        _calloutLink.Visibility = m.CalloutAction is null ? Visibility.Collapsed : Visibility.Visible;
+        if (m.CalloutAction is { } act && !Equals(_calloutLink.Content, act.Label))
         {
-            _syncOpen.Content = open.Label;
-            AutomationProperties.SetName(_syncOpen, $"{open.Label}: {m.Name}");
+            _calloutLink.Content = act.Label;
+            AutomationProperties.SetName(_calloutLink, $"{act.Label}: {m.Name}");
         }
         Paint(m);
         if (actionsChanged) BuildActions(m);
@@ -118,7 +168,7 @@ public sealed class InfobaseCard : Grid
         ToolTipService.SetToolTip(t, text.Length > 0 ? text : null);
     }
 
-    /// <summary>Colours follow this card's theme: status words carry their state's ink, with a dot.</summary>
+    /// <summary>Colours follow this card's theme: each state is a pill — its state's fill and ink, with a dot.</summary>
     private void Paint(InfobaseCardModel m)
     {
         Background = ThemeBrushes.Get(this, "PanelBackgroundBrush");
@@ -127,22 +177,39 @@ public sealed class InfobaseCard : Grid
         _icon.Foreground = ThemeBrushes.Get(this, "InfoBrush");
         var muted = ThemeBrushes.Get(this, "TextFillColorSecondaryBrush");
         _meta.Foreground = _syncDetail.Foreground = _hereDetail.Foreground = muted;
-        Status(_syncTitle, m.SyncKind, m.SyncTitle);
-        Status(_hereTitle, m.HereKind, m.HereTitle);
+        Status(_syncPill, _syncTitle, m.SyncKind, m.SyncTitle);
+        Status(_herePill, _hereTitle, m.HereKind, HereWords(m.HereTitle));
+        _callout.Background = ThemeBrushes.Get(this, "WarnPillBrush");
+        _calloutText.Foreground = _calloutLink.Foreground = ThemeBrushes.Get(this, "WarnBrush");
     }
 
-    private void Status(TextBlock t, Pill kind, string text)
+    /// <summary>A one-word engine state names what it is about («Ready» → «1C ready»); a phrase stays as it is.</summary>
+    private static string HereWords(string title) =>
+        title.Contains(' ') || title.Length == 0 ? title : "1C " + char.ToLowerInvariant(title[0]) + title[1..];
+
+    /// <summary>The table's pill (ResultTable.ShowPill): fill + ink + dot; Neutral is words and a ring, no fill.</summary>
+    private void Status(Border pill, TextBlock t, Pill kind, string text)
     {
-        t.Foreground = kind == Pill.Neutral ? ThemeBrushes.Get(this, "TextFillColorSecondaryBrush") : ThemeBrushes.Get(this, kind + "Brush");
+        bool quiet = kind == Pill.Neutral;
+        pill.Background = quiet ? null : ThemeBrushes.Get(this, kind + "PillBrush");
+        pill.Padding = quiet ? new Thickness(0) : new Thickness(8, 2, 10, 3);
+        t.Foreground = quiet ? ThemeBrushes.Get(this, "TextFillColorSecondaryBrush") : ThemeBrushes.Get(this, kind + "Brush");
         t.Inlines.Clear();
-        t.Inlines.Add(new Run { Text = kind == Pill.Neutral ? "○  " : "●  ", FontSize = 10 });
+        t.Inlines.Add(new Run { Text = quiet ? "○  " : "●  ", FontSize = 9 });
         t.Inlines.Add(new Run { Text = text });
-        ToolTipService.SetToolTip(t, text);
+        ToolTipService.SetToolTip(pill, text);
     }
 
     private void BuildActions(InfobaseCardModel m)
     {
         _actions.Children.Clear();
+        if (m.SyncOpen is { } open)
+        {
+            var s = new Button { Content = open.Label, Padding = new Thickness(12, 5, 12, 6) };
+            s.Click += (_, _) => _model?.SyncOpen?.Run();
+            AutomationProperties.SetName(s, $"{open.Label}: {m.Name}");
+            _actions.Children.Add(s);
+        }
         if (m.Primary is { } p)
         {
             var b = new Button

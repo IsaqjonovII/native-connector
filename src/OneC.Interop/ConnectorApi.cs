@@ -52,6 +52,9 @@ public static class ConnectorApi
         [PreserveSig] int GetHelpContext(out int ctx);
     }
 
+    private static readonly object FirstConnect = new();
+    private static bool _initialised;
+
     /// <summary>Opens a 1C session. Caller owns the returned connection object.</summary>
     public static object Connect(object connector, string connectionString, ErrorContext ctx)
     {
@@ -59,7 +62,17 @@ public static class ConnectorApi
             throw OneCException.Host("object is not a V83.ComConnector (IV8COMConnector missing)", ctx, "Connect");
 
         IntPtr p = IntPtr.Zero;
-        int hr = c.Connect(connectionString, ref p);
+        int hr;
+        // The first Connect of a process initialises 1C itself, and 8.3.27 does not survive a second one
+        // beside it: every parallel first Connect raised a native exception (0x80004005, SEHException; 3 of 4
+        // bases), none once one had succeeded. So Connects run one at a time until the first success.
+        if (Volatile.Read(ref _initialised)) hr = c.Connect(connectionString, ref p);
+        else
+            lock (FirstConnect)
+            {
+                hr = c.Connect(connectionString, ref p);
+                if (hr >= 0 && p != IntPtr.Zero) Volatile.Write(ref _initialised, true);
+            }
         // Opening a base again after its last session closed re-initialises 1C's ImageMagick,
         // which leaves a crash filter that loops forever (NativeProcess).
         NativeProcess.RestoreCrashFilter();

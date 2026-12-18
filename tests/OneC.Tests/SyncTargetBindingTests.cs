@@ -35,4 +35,22 @@ public sealed class SyncTargetBindingTests : IDisposable
         // Bases are independent.
         Assert.Equal("bound", TargetBinding.Apply(File, "kansler", Python, Db("kan-python"), false, T0));
     }
+
+    [Fact]
+    public void ARelinkTheUserMadeMovesTheBaseToTheNewRecordOfTheSameBackend()
+    {
+        // KAN was added to AIBA (record 9), that record went, and it was added again (record 10): the engine refused
+        // record 10 and crash-looped. A link made after the binding is the user's own move.
+        const string Old = "next:custom|9", New = "next:custom|10";
+        Assert.Equal("bound", TargetBinding.Apply(File, "KAN", Old, Db("custom"), false, T0));
+        // An older link (or none) is not a move: still refused.
+        Assert.Throws<TargetBinding.RefusedException>(() => TargetBinding.Apply(File, "KAN", New, Db("custom"), false, T0.AddHours(1), T0.AddMinutes(-1)));
+        Assert.Throws<TargetBinding.RefusedException>(() => TargetBinding.Apply(File, "KAN", New, Db("custom"), false, T0.AddHours(1)));
+        // A newer link: moved, in the same backend's db (the caller forgets the base there).
+        Assert.StartsWith(TargetBinding.Relinked + " from " + Old,
+                          TargetBinding.Apply(File, "KAN", New, Db("custom"), false, T0.AddHours(1), T0.AddMinutes(30)));
+        Assert.Equal("same", TargetBinding.Apply(File, "KAN", New, Db("custom"), false, T0.AddHours(2), T0.AddMinutes(30)));
+        // A move to ANOTHER backend still needs its own state, newer link or not.
+        Assert.Throws<TargetBinding.RefusedException>(() => TargetBinding.Apply(File, "KAN", Rust, Db("custom"), false, T0.AddHours(3), T0.AddHours(3)));
+    }
 }

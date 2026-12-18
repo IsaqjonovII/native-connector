@@ -26,7 +26,11 @@ public enum NoticeKind { Info, Success, Warning, Error }
 /// </summary>
 internal static class Notifier
 {
-    private const string Aumid = "AIBA.Connector";
+    // A development copy (its own data folder, AIBA_CONNECTOR_DATA) gets its own identity and Start-menu entry: under
+    // the installed app's, every dev build that started repointed the user's «AIBA Connector» shortcut at itself.
+    private static readonly bool DevCopy = Environment.GetEnvironmentVariable("AIBA_CONNECTOR_DATA") is { Length: > 0 };
+    private static readonly string Aumid = DevCopy ? "AIBA.Connector.Dev" : "AIBA.Connector";
+    private static readonly string ShortcutName = DevCopy ? "AIBA Connector (dev)" : "AIBA Connector";
     private static ToastNotifier? _toasts;
 
     /// <summary>Gives the process its Windows identity (name + logo in a toast). Call once, before the window.</summary>
@@ -36,13 +40,13 @@ internal static class Notifier
         {
             using (var k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + Aumid))
             {
-                k.SetValue("DisplayName", "AIBA Connector");
+                k.SetValue("DisplayName", ShortcutName);
                 k.SetValue("IconUri", Path.Combine(AppContext.BaseDirectory, "Assets", "AppLogo.png"));
             }
             // The registry entry alone is refused (0x80070490, measured): Windows resolves an
             // unpackaged app's toast identity through a Start-menu shortcut carrying the same ID.
             // It doubles as the app's Start-menu entry.
-            StartMenuShortcut.Ensure("AIBA Connector", Environment.ProcessPath!, Aumid);
+            StartMenuShortcut.Ensure(ShortcutName, Environment.ProcessPath!, Aumid);
             SetCurrentProcessExplicitAppUserModelID(Aumid);
             _toasts = ToastNotificationManager.CreateToastNotifier(Aumid);
             App.Log("notifications: ready; " + (WindowsBlocks() ?? "Windows shows them"));

@@ -42,6 +42,7 @@ public sealed class FeedStatPoller
         public LogStat? Last;
         public DateTimeOffset NextPollAt;
         public DateTimeOffset LastGrowthAt;
+        public DateTimeOffset? UnreadableSince;
     }
 
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
@@ -63,6 +64,9 @@ public sealed class FeedStatPoller
 
     public void Unwatch(string baseId) => _entries.Remove(baseId);
 
+    /// <summary>Since when the base's log cannot be read (folder gone, no access, the 1C reader down); null = readable.</summary>
+    public DateTimeOffset? UnreadableSince(string baseId) => _entries.GetValueOrDefault(baseId)?.UnreadableSince;
+
     /// <summary>Polls the due bases; returns those whose newest log file changed since the last stat.</summary>
     public List<string> Tick(DateTimeOffset now)
     {
@@ -79,6 +83,10 @@ public sealed class FeedStatPoller
             var s = _stat.Stat(e.LogDir);
             bool changed = e.Last is { } prev && s is { } cur && (cur.File != prev.File || cur.Length != prev.Length || cur.WriteTimeUtc != prev.WriteTimeUtc);
             if (changed) { e.LastGrowthAt = now; grown.Add(e.BaseId); }
+            // Readable again: what was written meanwhile may have left the newest file as it was (or the
+            // first look ever failed), so one drain from the stored cursor settles it.
+            if (s is not null && e.UnreadableSince is not null && !changed) grown.Add(e.BaseId);
+            e.UnreadableSince = s is null ? e.UnreadableSince ?? now : null;
             e.Last = s ?? e.Last;
             var interval = now - e.LastGrowthAt < _budgets.FeedQuietAfter ? _budgets.FeedPollActive : _budgets.FeedPollIdle;
             e.NextPollAt = now + interval;

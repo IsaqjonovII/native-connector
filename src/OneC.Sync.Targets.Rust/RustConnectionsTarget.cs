@@ -10,8 +10,12 @@ namespace OneC.Sync.Targets.Rust;
 /// belongs to, learnt from that connection's config (its own partition plus its organisation bindings).
 /// The engine reads a connection's config before it writes to it.
 /// </summary>
-public sealed class RustConnectionsTarget : IBackendSyncTarget, ICoverageTarget
+public sealed class RustConnectionsTarget : IBackendSyncTarget, ICoverageTarget, IStatusBatchTarget
 {
+    /// <summary>Every connection's heartbeat in one call, sent by the first connection's client (one module, one token).</summary>
+    public Task<TargetResult?> ReportStatusesAsync(IReadOnlyList<BaseStatus> all, CancellationToken ct) =>
+        _byConnection.Values.First().ReportStatusesAsync(all, ct);
+
     private readonly IReadOnlyDictionary<string, RustSyncTarget> _byConnection;
     private readonly ConcurrentDictionary<string, RustSyncTarget> _byPartition = new(StringComparer.Ordinal);
 

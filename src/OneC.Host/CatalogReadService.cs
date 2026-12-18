@@ -33,6 +33,12 @@ public sealed record CatalogQuery
 
     /// <summary>Sync: each row also carries <c>dataVersion</c> (ВерсияДанных from the same query).</summary>
     public bool WithVersion { get; init; }
+
+    /// <summary>
+    /// False = no tabular sections even with every attribute: the old <c>fields=-</c>, which read every attribute
+    /// (its empty field list fell through to «all», main.os:7781) but no section (main.os:8003).
+    /// </summary>
+    public bool Tabular { get; init; } = true;
 }
 
 public sealed record CatalogPage(
@@ -54,6 +60,7 @@ public sealed class CatalogReadService
 {
     public const int MaxLimit = 100_000;
     private const string OwnerInnFilter = "_ownerInn";
+    private const string RefsFilter = "_refs";
 
     private readonly SessionManager _sessions;
 
@@ -71,15 +78,17 @@ public sealed class CatalogReadService
     /// One element with every attribute. Unlike the old by-id route it carries tabular
     /// sections too, so it is the same row the list returns (D33).
     /// </summary>
-    public Dictionary<string, object?> ById(string baseName, string catalog, string id, CancellationToken ct = default, bool withVersion = false)
+    /// <param name="withTabular">False: the old by-id row (main.os:8299), without sections.</param>
+    public Dictionary<string, object?> ById(string baseName, string catalog, string id, CancellationToken ct = default, bool withVersion = false,
+                                            bool withTabular = true)
     {
         ReadService.ValidateIdentifier(catalog, "catalog");
         if (catalog.Contains('.')) throw new ArgumentException($"catalog '{catalog}' must be a bare name", nameof(catalog));
         if (!Guid.TryParse(id, out _)) throw new ArgumentException($"'{id}' is not a GUID", nameof(id));
 
         return QueryKit.Healing(baseName, () => _sessions.Use(baseName, ctx =>
-            ReadOne(ctx, catalog, id, withTabular: true, ct, withVersion)
-            ?? throw OneCException.Host($"Справочник.{catalog} {id} not found", ctx.Error, "catalog", catalog), ct));
+            ReadOne(ctx, catalog, id, withTabular, ct, withVersion)
+            ?? throw OneCException.Host($"Справочник.{catalog} {id} not found", ctx.Error, "catalog", catalog, notFound: OneCException.MissingObject), ct));
     }
 
     /// <summary>One element on the caller's session, or null. <paramref name="withTabular"/>
@@ -100,10 +109,11 @@ public sealed class CatalogReadService
     {
         var schema = CatalogSchemas.Get(ctx, q.Catalog);
         var (attrs, ignored) = Resolve(schema, q.Fields);
-        var filters = FilterTerms(q.Filters);
-        string? filterWhere = filters.Count > 0 ? string.Join(" И ", filters.Select(f => f.Term)) : null;
+        var terms = FilterTerms(q.Filters, q.Catalog);
+        string? filterWhere = terms.Count > 0 ? string.Join(" И ", terms.Select(f => f.Term)) : null;
 
         using var scope = new ComScope();
+        var filters = terms.Select(f => (f.Term, f.Param, Value: QueryKit.FilterValue(ctx, scope, f.Value))).ToList();
 
         // The count is a full scan; the old adapter skips it for skipTotal and for any filtered
         // read (-1), but always runs it for a count-only call (main.os:6004).
@@ -124,7 +134,7 @@ public sealed class CatalogReadService
         foreach (var f in filters) QueryKit.SetParameter(ctx, query, f.Param, f.Value);
         if (keyset) QueryKit.SetParameter(ctx, query, "after", QueryKit.RefByGuid(ctx, scope, "Справочники", q.Catalog, q.After!));
 
-        var rows = ReadRows(ctx, scope, query, schema, attrs, withTabular: q.Fields is null,
+        var rows = ReadRows(ctx, scope, query, schema, attrs, withTabular: q.Fields is null && q.Tabular,
                             skip: keyset ? 0 : q.Offset, take: q.Limit, ct, q.WithVersion);
         string? next = keyset && rows.Count == q.Limit ? (string?)rows[^1]["id"] : null;
         return new CatalogPage(rows, total, next, ignored, ctx.SessionId, 0);
@@ -228,17 +238,46 @@ public sealed class CatalogReadService
         return (attrs, ignored);
     }
 
-    internal static List<(string Term, string Param, object? Value)> FilterTerms(IReadOnlyDictionary<string, object?>? filters)
+    /// <param name="catalog">The catalog read: <c>_refs</c> (comma-separated GUIDs) becomes <c>Ссылка В (…)</c> of it (main.os:7914).</param>
+    internal static List<(string Term, string Param, object? Value)> FilterTerms(IReadOnlyDictionary<string, object?>? filters, string? catalog = null)
     {
         var list = new List<(string, string, object?)>();
         if (filters is null) return list;
         int i = 0;
         foreach (var (key, value) in filters)
         {
-            string field = key == OwnerInnFilter ? "Владелец.ИНН" : key;
+            if (key == RefsFilter)
+            {
+                if (catalog is null) throw new ArgumentException($"filter '{RefsFilter}' needs the catalog");
+                var guids = new List<string>();
+                foreach (var raw in (Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "").Split(','))
+                {
+                    if (raw.Trim() is not { Length: > 0 } g) continue;
+                    guids.Add(Guid.TryParse(g, out var guid) ? guid.ToString("D")
+                        : throw new ArgumentException($"filter '{RefsFilter}': '{g}' is not a GUID"));
+                }
+                string rp = "f" + i++;
+                list.Add(($"Ссылка В (&{rp})", rp, new RefFilter("Справочники", catalog, "", guids)));
+                continue;
+            }
+            string field = key switch
+            {
+                OwnerInnFilter => "Владелец.ИНН",
+                "deletionMark" => "ПометкаУдаления",
+                "isFolder" => "ЭтоГруппа",
+                "code" => "Код",
+                "name" => "Наименование",
+                _ => key
+            };
             ReadService.ValidateIdentifier(field, "filter");
+            // Query-string values arrive as text: "false" compared with a Boolean attribute, or "2026-01-01" with a
+            // Date one, matched nothing — 0 rows and no error (old f26ff3f fixed documents only). Cast as the document
+            // filters do; numbers stay text (a code like "000123" is text).
+            object? v = value;
+            if (field is "ПометкаУдаления" or "ЭтоГруппа" or "Предопределенный" && v is string sb) v = DocumentFilters.ParseBool(sb);
+            if (v is string sd && DocumentFilters.LooksLikeIsoDate(sd) && DocumentFilters.TryParseIsoDate(sd) is { } parsed) v = parsed;
             string p = "f" + i++;
-            list.Add(($"{field} = &{p}", p, value));
+            list.Add(($"{field} = &{p}", p, v));
         }
         return list;
     }

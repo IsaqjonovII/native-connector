@@ -41,8 +41,24 @@ public sealed record DocumentQuery
 
     /// <summary>Sync: each row also carries <c>dataVersion</c> (ВерсияДанных from the same query).</summary>
     public bool WithVersion { get; init; }
+
+    /// <summary>
+    /// Stop the page once its documents' tabular lines reach this many cells (lines × columns; at least one document
+    /// always). 0 = no cap. A 500-document page of Kanstik Инвентаризация (~500 KB a document) passed the 64 MB pipe
+    /// frame and was retried forever.
+    /// </summary>
+    public long MaxCells { get; init; }
+
+    /// <summary>
+    /// The old <c>refs=objects</c> (ПреобразоватьЗначениеПоРежиму, main.os:3526): every reference in the header and the
+    /// tabular lines as <c>{id, type, name}</c> (type = XML type name, name = the usual rendering); enums, primitives
+    /// and empty references as usual. Lists only.
+    /// </summary>
+    public bool RefObjects { get; init; }
 }
 
+/// <param name="HasMore">More rows follow this page (it was full, or cut by <see cref="DocumentQuery.MaxCells"/>) — the
+/// reader must not guess from rows == limit, which a cut page breaks.</param>
 public sealed record DocumentPage(
     List<Dictionary<string, object?>> Rows,
     long TotalCount,
@@ -51,7 +67,8 @@ public sealed record DocumentPage(
     string? Next,
     IReadOnlyList<string> IgnoredFields,
     string Document,
-    int SessionId);
+    int SessionId,
+    bool HasMore = false);
 
 /// <summary>
 /// Document reads with the old adapter's row shape (ПолучитьДокументы, main.os:7421):
@@ -81,7 +98,7 @@ public sealed class DocumentReadService
         if (!Guid.TryParse(id, out _)) throw new ArgumentException($"'{id}' is not a GUID", nameof(id));
         var rows = ByIds(baseName, document, new[] { id }, ct, withVersion);
         return rows.Count > 0 ? rows[0]
-            : throw OneCException.Host($"Документ.{document} {id} not found", ErrorContext.None, "document", document);
+            : throw OneCException.Host($"Документ.{document} {id} not found", ErrorContext.None, "document", document, notFound: OneCException.MissingObject);
     }
 
     /// <summary>
@@ -164,22 +181,31 @@ public sealed class DocumentReadService
               $" УПОРЯДОЧИТЬ ПО Дата {(asc ? "ВОЗР" : "УБЫВ")}, Ссылка";
 
         var query = QueryKit.NewQuery(ctx, scope, pick);
-        foreach (var f in filters.Terms) QueryKit.SetParameter(ctx, query, f.Param, f.Value);
+        foreach (var f in filters.Terms) QueryKit.SetParameter(ctx, query, f.Param, QueryKit.FilterValue(ctx, scope, f.Value));
         if (q.CursorDate is { } cd) QueryKit.SetParameter(ctx, query, "cursorDate", cd);
         foreach (var w in window) QueryKit.SetParameter(ctx, query, w.Param, w.Value);
         if (keyset) QueryKit.SetParameter(ctx, query, "after", QueryKit.RefByGuid(ctx, scope, "Документы", name, q.After!));
 
+        // The offset's documents are skipped here, before anything is rendered, unless a contract filter must see
+        // rendered values first: rendering Limit+Offset documents to keep Limit made every later page of a long run
+        // of one date cost more than the one before (O(n²) for a small page size).
+        bool preSkip = !filters.HasPostFilter && !keyset;
+        int pickedCount = 0;
         var order = new List<string>();
         var refs = QueryKit.NewArray(ctx, scope);
         var picked = QueryKit.Execute(ctx, scope, query);
         while (picked.CallBool("Следующий", ctx.Error))
         {
             ct.ThrowIfCancellationRequested();
+            if (preSkip && pickedCount++ < q.Offset) continue;
+            if (!preSkip) pickedCount++;
             using var one = new ComScope();
             var r = one.Track(picked.Get("id", ctx.Error), "Ссылка");
             order.Add(OneCValue.RefGuid(r, ctx)!);
             QueryKit.Add(ctx, refs, r);
         }
+        // Phase 1 asked for exactly this many: getting them all means more may follow.
+        bool full = pickedCount >= (keyset ? q.Limit : q.Limit + q.Offset);
 
         // Phase 2 — render just those documents, then keep the phase-1 order. The contract
         // filters, the offset and the limit apply in that order, as in the old loop.
@@ -189,12 +215,12 @@ public sealed class DocumentReadService
         {
             var render = QueryKit.NewQuery(ctx, scope, BuildSelect(schema, attrs, null, "Ссылка В (&refs)", null));
             QueryKit.SetParameter(ctx, render, "refs", refs);
-            foreach (var row in ReadRows(ctx, scope, render, schema, attrs, batch, ct, q.WithVersion)) rendered[(string)row["id"]!] = row;
+            foreach (var row in ReadRows(ctx, scope, render, schema, attrs, batch, ct, q.WithVersion, q.RefObjects)) rendered[(string)row["id"]!] = row;
             // The contract filters below read rendered values; resolve before filtering.
             batch.Patch(rendered.Values);
         }
         var rows = new List<Dictionary<string, object?>>(Math.Min(q.Limit, order.Count));
-        int skipped = 0;
+        int skipped = preSkip ? q.Offset : 0;                                  // already skipped in phase 1
         foreach (var id in order)
         {
             if (rows.Count >= q.Limit) break;
@@ -204,19 +230,49 @@ public sealed class DocumentReadService
             rows.Add(row);
         }
 
-        // The tabular query takes phase 1's refs; lines of documents not returned are skipped.
+        bool cut = false;
         if (q.Tabular && schema.Tabular.Count > 0 && rows.Count > 0)
         {
+            // The lines are read for the returned documents only (phase 1's refs also held the skipped ones).
+            using var pageScope = new ComScope();
+            var manager = QueryKit.Manager(ctx, pageScope, "Документы", name);
+            object PageRefs()
+            {
+                var a = QueryKit.NewArray(ctx, pageScope);
+                foreach (var r in rows) { using var one = new ComScope(); QueryKit.Add(ctx, a, QueryKit.RefFrom(ctx, one, manager, (string)r["id"]!)); }
+                return a;
+            }
+            var pageRefs = PageRefs();
+            if (q.MaxCells > 0)
+            {
+                // One count over every section, before a single line is rendered: the page keeps the documents
+                // that fit the budget (always the first), so its size is known before its cost is paid.
+                var cells = TabularSections.CellsPerDocument(ctx, pageScope, "Документ." + name, schema.Tabular, pageRefs);
+                long sum = 0;
+                int keep = 0;
+                foreach (var r in rows)
+                {
+                    sum += cells.GetValueOrDefault((string)r["id"]!);
+                    if (keep > 0 && sum > q.MaxCells) break;
+                    keep++;
+                }
+                if (keep < rows.Count)
+                {
+                    rows.RemoveRange(keep, rows.Count - keep);
+                    cut = true;
+                    pageRefs = PageRefs();
+                }
+            }
             using var linesBatch = new RefBatch(ctx);
-            TabularSections.Load(ctx, "Документ." + name, schema.Tabular, refs,
-                                 rows.ToDictionary(r => (string)r["id"]!, StringComparer.Ordinal), includeEmpty: false, ct, linesBatch);
+            TabularSections.Load(ctx, "Документ." + name, schema.Tabular, pageRefs,
+                                 rows.ToDictionary(r => (string)r["id"]!, StringComparer.Ordinal), includeEmpty: false, ct, linesBatch, q.RefObjects);
             linesBatch.Patch(rows);
         }
 
         var (nextDate, nextSkip) = NextDateCursor(rows, q.CursorDate, q.Offset);
-        // A full keyset page may have more after it; a short one was the end.
-        string? next = keyset && order.Count == q.Limit ? order[^1] : null;
-        return new DocumentPage(rows, total, nextDate, nextSkip, next, ignored, name, ctx.SessionId);
+        // A full keyset page may have more after it; a short one was the end. A cut page always has more.
+        string? next = !keyset ? null : cut ? (string)rows[^1]["id"]! : full ? order[^1] : null;
+        return new DocumentPage(rows, total, nextDate, nextSkip, next, ignored, name, ctx.SessionId, HasMore: full || cut);
     }
 
     /// <summary>
@@ -239,7 +295,7 @@ public sealed class DocumentReadService
     /// <summary>Every row of <paramref name="query"/>, rendered in the old shape (no tabular sections).</summary>
     private static List<Dictionary<string, object?>> ReadRows(
         SessionContext ctx, ComScope scope, object query, DocumentSchema schema, List<AttributeShape> attrs, RefBatch batch, CancellationToken ct,
-        bool withVersion = false)
+        bool withVersion = false, bool refObjects = false)
     {
         var cursor = QueryKit.Execute(ctx, scope, query);
         int orgIndex = schema.OrgAttribute is null ? -1 : attrs.FindIndex(a => a.Name == schema.OrgAttribute);
@@ -255,7 +311,7 @@ public sealed class DocumentReadService
             row["posted"] = cursor.GetBool("pst", ctx.Error);
             row["deletionMark"] = cursor.GetBool("dm", ctx.Error);
             for (int i = 0; i < attrs.Count; i++)
-                row[attrs[i].Name] = LegacyValue.Read(cursor, "a" + i, attrs[i], ctx, batch);
+                row[attrs[i].Name] = LegacyValue.Read(cursor, "a" + i, attrs[i], ctx, batch, refObjects);
             if (orgIndex >= 0 && QueryKit.OrgGuid(cursor, "a" + orgIndex, ctx) is { } org)
                 row["orgRef"] = org;
             if (withVersion) row["dataVersion"] = cursor.Get("dv", ctx.Error) as string;

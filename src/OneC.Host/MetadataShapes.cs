@@ -89,7 +89,7 @@ public static class MetadataShapes
         var coll = scope.Track(Dispatch.Get(md, collection, ctx.Error), collection);
         var found = Dispatch.Call(coll, "Найти", ctx.Error, name);
         if (found is null || !Marshal.IsComObject(found))
-            throw OneCException.Host($"{what} '{name}' not found", ctx.Error, what, name);
+            throw OneCException.Host($"{what} '{name}' not found", ctx.Error, what, name, notFound: OneCException.MissingMetadata);
         return scope.Track(found, name);
     }
 
@@ -216,14 +216,15 @@ public static class MetadataShapes
 
     /// <summary>
     /// ЗНАЧЕНИЕ(…ПустаяСсылка) is written with Russian names; a configuration whose script
-    /// variant is English reports <c>Catalog.X</c> and simply does not get the shortcut.
+    /// variant is English reports <c>Catalog.X</c> and simply does not get the shortcut. Calculation types do
+    /// not get it either: ЗНАЧЕНИЕ() runs the object's manager module, and the one of ПланВидовРасчета.Начисления
+    /// does not compile in an external connection (bilim, eco: every payroll document failed to read).
     /// </summary>
     private static bool IsRussianRefKind(string fullName) =>
         fullName.StartsWith("Справочник.", StringComparison.Ordinal) ||
         fullName.StartsWith("Документ.", StringComparison.Ordinal) ||
         fullName.StartsWith("ПланСчетов.", StringComparison.Ordinal) ||
         fullName.StartsWith("ПланВидовХарактеристик.", StringComparison.Ordinal) ||
-        fullName.StartsWith("ПланВидовРасчета.", StringComparison.Ordinal) ||
         fullName.StartsWith("ПланОбмена.", StringComparison.Ordinal);
 
     /// <summary>XMLТип(Тип).ИмяТипа — "UUID" for УникальныйИдентификатор, null when unmapped.</summary>

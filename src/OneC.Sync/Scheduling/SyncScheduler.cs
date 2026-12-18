@@ -44,11 +44,19 @@ public sealed class SyncScheduler
         public required string BaseId;
         public required bool IsFile;
         public bool FeedGrew;
+        public bool Urgent;
         public DateTimeOffset LastServedAt = DateTimeOffset.MinValue;
         public Active? Running;
     }
 
-    private sealed record Active(int Priority, DateTimeOffset Since, CancellationTokenSource Stop, Task Task);
+    private sealed record Active(int Priority, DateTimeOffset Since, CancellationTokenSource Stop, Task Task, bool Urgent = false);
+
+    /// <summary>
+    /// Bases AIBA just wrote to run beside the normal slots, up to this many at once: a slot frees only between work
+    /// items, and on a backlog one item can take a minute (a rename's referrer search) — measured 53 s for a write to
+    /// come back while all slots were busy.
+    /// </summary>
+    public const int UrgentSlots = 2;
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, BaseState> _bases = new(StringComparer.Ordinal);
@@ -69,6 +77,8 @@ public sealed class SyncScheduler
 
     public SyncBudgets Budgets { get; }
     public SyncLeases Leases { get; }
+    /// <summary>Asked only when a first copy, recovery or timed pass is waiting; true holds those back.</summary>
+    public Func<bool>? LowMemory { get; set; }
     public long StatCalls => _poller.StatCalls;
     public long Activations { get; private set; }
     public long Preemptions { get; private set; }
@@ -88,6 +98,19 @@ public sealed class SyncScheduler
             if (logDir is not null) _poller.Watch(baseId, logDir, _now());
         }
     }
+
+    /// <summary>
+    /// Someone waits for this base right now (AIBA's own write just landed in 1C): it goes ahead of routine work
+    /// at the next tick and reads its log. Any thread.
+    /// </summary>
+    public void Urgent(string baseId)
+    {
+        lock (_gate)
+            if (_bases.TryGetValue(baseId, out var b)) { b.Urgent = true; b.FeedGrew = true; }
+    }
+
+    /// <summary>Since when the base's log cannot be read; null = readable (or it has none). Any thread.</summary>
+    public DateTimeOffset? FeedUnreadableSince(string baseId) { lock (_gate) return _poller.UnreadableSince(baseId); }
 
     public void RemoveBase(string baseId)
     {
@@ -114,16 +137,31 @@ public sealed class SyncScheduler
             var ready = new List<(BaseState Base, int Priority)>();
             foreach (var b in _bases.Values.Where(b => b.Running is null))
             {
-                int? p = b.FeedGrew ? SyncPriority.Incremental : null;
+                int? p = b.Urgent ? SyncPriority.Destructive : b.FeedGrew ? SyncPriority.Incremental : null;
                 if (_demand.Get(b.BaseId, now) is { } d && d.DueAt <= now) p = p is null ? d.Priority : Math.Min(p.Value, d.Priority);
                 if (p is not null) ready.Add((b, p.Value));
             }
+            // Every base opened costs the 1C server memory it does not give back soon: short of RAM, only
+            // changed bases (which are in use, so loaded anyway) go on.
+            if (ready.Any(r => r.Priority > SyncPriority.Incremental) && LowMemory?.Invoke() == true)
+                ready.RemoveAll(r => r.Priority > SyncPriority.Incremental);
             ready.Sort((x, y) => x.Priority != y.Priority ? x.Priority.CompareTo(y.Priority) : x.Base.LastServedAt.CompareTo(y.Base.LastServedAt));
+
+            var activated = new List<string>();
+            // Urgent bases first, on their own slots: they neither wait for nor stop a normal one.
+            int urgentFree = UrgentSlots - _bases.Values.Count(b => b.Running is { Urgent: true });
+            foreach (var (b, p) in ready.Where(r => r.Base.Urgent).ToList())
+            {
+                if (urgentFree <= 0) break;
+                Activate(b, p, now, urgent: true);
+                activated.Add(b.BaseId);
+                ready.RemoveAll(r => ReferenceEquals(r.Base, b));
+                urgentFree--;
+            }
 
             Preempt(ready, now);
 
-            var activated = new List<string>();
-            int active = _bases.Values.Count(b => b.Running is not null);
+            int active = _bases.Values.Count(b => b.Running is { Urgent: false });
             foreach (var (b, p) in ready)
             {
                 if (active >= Budgets.MaxActiveBases) break;
@@ -143,8 +181,8 @@ public sealed class SyncScheduler
     private void Preempt(List<(BaseState Base, int Priority)> ready, DateTimeOffset now)
     {
         if (ready.Count == 0) return;
-        var running = _bases.Values.Where(b => b.Running is { Stop.IsCancellationRequested: false }).ToList();
-        int free = Math.Max(0, Budgets.MaxActiveBases - _bases.Values.Count(b => b.Running is not null));
+        var running = _bases.Values.Where(b => b.Running is { Stop.IsCancellationRequested: false, Urgent: false }).ToList();
+        int free = Math.Max(0, Budgets.MaxActiveBases - _bases.Values.Count(b => b.Running is { Urgent: false }));
         // Bases that will not get a slot this round, best first; each may stop one running base.
         foreach (var (_, wp) in ready.Skip(free))
         {
@@ -159,18 +197,19 @@ public sealed class SyncScheduler
         }
     }
 
-    private void Activate(BaseState b, int priority, DateTimeOffset now)
+    private void Activate(BaseState b, int priority, DateTimeOffset now, bool urgent = false)
     {
         var stop = new CancellationTokenSource();
         bool grew = b.FeedGrew;
         b.FeedGrew = false;
+        b.Urgent = false;
         b.LastServedAt = now;
         var activation = new BaseActivation(b.BaseId, b.IsFile, priority, grew, Leases, Budgets, stop.Token);
         var agent = _agents(b.BaseId);
         Task task;
         try { task = Task.Run(() => agent.RunAsync(activation)); }
         catch (Exception e) { task = Task.FromException(e); }
-        b.Running = new Active(priority, now, stop, task);
+        b.Running = new Active(priority, now, stop, task, urgent);
         Activations++;
     }
 

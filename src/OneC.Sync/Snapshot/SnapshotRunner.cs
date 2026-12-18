@@ -17,6 +17,8 @@ public sealed record SnapshotOptions
     /// <summary>Upload batch caps (§15), lowered further by the target's own.</summary>
     public long MaxBatchBytes { get; init; } = 8L * 1024 * 1024;
     public int MaxBatchRows { get; init; } = 2_000;
+    /// <summary>What one page read should cost at most; slower pages shrink the next (<see cref="SnapshotRunner.NextSize"/>).</summary>
+    public TimeSpan TargetPageTime { get; init; } = TimeSpan.FromSeconds(15);
 }
 
 public enum SnapshotOutcome { Complete, Stopped, NoSession }
@@ -89,7 +91,7 @@ public sealed class SnapshotRunner(SyncDb db, IOneCReader reader, Uploader uploa
                 while (true)
                 {
                     if (a.Stop.IsCancellationRequested || a.Leases.ShouldYield(a.BaseId) || fail.IsCancellationRequested) return;
-                    var page = await ReadAsync(a.BaseId, t, slice, pos, fail.Token);
+                    var page = await ReadSizedAsync(a.BaseId, t, slice, pos, fail.Token);
                     Interlocked.Add(ref rowsRead, page.Rows.Count);
                     pos = PagePosition.Next(t.Family, pos, page);
                     bool last = !page.HasMore;
@@ -183,9 +185,80 @@ public sealed class SnapshotRunner(SyncDb db, IOneCReader reader, Uploader uploa
         return plan;
     }
 
-    private Task<SourcePage> ReadAsync(string baseId, TablePlan t, SnapshotSlice s, PagePosition pos, CancellationToken ct)
+    /// <summary>
+    /// The page size this run reads <c>table</c> with: it starts at <see cref="SnapshotOptions.PageSize"/> and follows
+    /// what the pages cost — a page slower than <see cref="SnapshotOptions.TargetPageTime"/> shrinks the next one in
+    /// proportion, a fast one lets it grow back (doubling) — and a page that timed out or did not fit a frame is read
+    /// again at half the size, down to one row. In memory only: a new run starts from the default again.
+    /// (Old Connector afcaca7 / 851bf9e: a fixed 500-document page of ЗаказПоставщику never finished in 120 s, and
+    /// 25 Инвентаризация documents took 83 s, past the write deadline.)
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _sizes = new(StringComparer.Ordinal);
+
+    private async Task<SourcePage> ReadSizedAsync(string baseId, TablePlan t, SnapshotSlice s, PagePosition pos, CancellationToken ct)
     {
-        int n = _o.PageSize;
+        while (true)
+        {
+            int n = _sizes.GetOrAdd(t.Table, _o.PageSize);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                var page = await ReadAsync(baseId, t, s, pos, n, ct);
+                _sizes[t.Table] = NextSize(n, sw.Elapsed, _o.PageSize, _o.TargetPageTime);
+                return page;
+            }
+            catch (OneCPageTooBigException) when (n > 1)
+            {
+                _sizes[t.Table] = Math.Max(1, n / 2);
+            }
+            catch (OneCPageTooBigException) when (t.Family == Families.Document)
+            {
+                // One document, and it failed: once may be bad luck, twice is the document.
+                if (_failsAtOne.AddOrUpdate(t.Table + "|" + pos.Encode(), 1, (_, k) => k + 1) < 2) continue;
+                if (await ParkAsync(baseId, t, s, pos, ct) is { } stepped) return stepped;
+                throw;
+            }
+        }
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _failsAtOne = new(StringComparer.Ordinal);
+
+    public static string ParkedKey(string baseId, string table, string key) => $"parked:{baseId}:{table}:{key}";
+    public static string ParkedPrefix(string baseId, string table) => $"parked:{baseId}:{table}:";
+
+    /// <summary>
+    /// A poison row (old 9a865d3: one Kanstik Инвентаризация document took 157–186 s even alone; re-read 15 times, it
+    /// held the table and every table after it): one document that fails twice as a 1-row page. Its id is read
+    /// without its body, it goes to the queue as a changed object (re-tried on its own, visible there), it is marked
+    /// parked, and the copy steps past it. Null when its id cannot be read either — then the table fails as before.
+    /// </summary>
+    private async Task<SourcePage?> ParkAsync(string baseId, TablePlan t, SnapshotSlice s, PagePosition pos, CancellationToken ct)
+    {
+        var next = await reader.PeekDocumentAsync(baseId, t.Name, pos.Date ?? s.From, pos.Skip, Date(s.From), Date(s.To), ct);
+        if (next is not { } doc) return null;
+        string key = doc.Id.ToLowerInvariant();
+        db.Write(tx =>
+        {
+            tx.UpsertWork(new WorkRequest(baseId, t.Table, key, t.IsMovement ? WorkFlags.Changed | WorkFlags.Movements : WorkFlags.Changed,
+                                          Incremental.ItemPriority.Verify));
+            tx.SetMeta(ParkedKey(baseId, t.Table, key), SyncDb.Iso(tx.Now) + "|" + doc.Version);
+        });
+        Console.Error.WriteLine($"sync: {baseId}/{t.Table}: document {key} ({doc.Date}) cannot be read in time even alone — parked, the copy goes on");
+        // Past exactly this one document: one more at its date, or the first at a new date.
+        int skip = doc.Date == pos.Date ? pos.Skip + 1 : 1;
+        return new SourcePage(new List<System.Text.Json.Nodes.JsonObject>(), true, doc.Date, skip);
+    }
+
+    /// <summary>The next page size after a page of <paramref name="size"/> rows took <paramref name="took"/>.</summary>
+    public static int NextSize(int size, TimeSpan took, int max, TimeSpan target)
+    {
+        if (took > target) return Math.Max(1, (int)(size * target.TotalMilliseconds / took.TotalMilliseconds));
+        if (took < target / 4) return Math.Min(max, size * 2);
+        return size;
+    }
+
+    private Task<SourcePage> ReadAsync(string baseId, TablePlan t, SnapshotSlice s, PagePosition pos, int n, CancellationToken ct)
+    {
         DateTime? from = Date(s.From), to = Date(s.To);
         return t.Family switch
         {

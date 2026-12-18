@@ -62,7 +62,8 @@ public sealed class SyncRenameTests : IDisposable
         return (new WorkExecutor(_db, new Dictionary<string, IWorkHandler>
         {
             [WorkKinds.SyncRecorder] = rec, [WorkKinds.DeleteObject] = deletes,
-            [WorkKinds.SyncObject] = new SyncObjectHandler(_db, _onec, up, tables, parts, deletes)
+            [WorkKinds.SyncObject] = new SyncObjectHandler(_db, _onec, up, tables, parts, deletes),
+            [WorkKinds.FollowRename] = new FollowRenameHandler(_onec, tables)
         }), t);
     }
 
