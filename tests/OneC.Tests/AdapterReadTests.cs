@@ -57,6 +57,15 @@ public class AdapterReadTests
     }
 
     [Fact]
+    public void Sync_verify_compares_numbers_at_the_digits_a_1C_number_has()
+    {
+        // C1: the verify printed 1C's double `1777641415.6499999` against the stored `.65` as a content difference.
+        Assert.Equal(SyncVerify.Norm(JsonValue.Create(1777641415.65m)), SyncVerify.Norm(JsonNode.Parse("1777641415.6499999")));
+        Assert.Equal(SyncVerify.Norm(JsonNode.Parse("1532.20")), SyncVerify.Norm(JsonNode.Parse("1532.2")));
+        Assert.NotEqual(SyncVerify.Norm(JsonNode.Parse("1777641415.64")), SyncVerify.Norm(JsonNode.Parse("1777641415.65")));
+    }
+
+    [Fact]
     public void A_regulated_vat_answer_is_the_old_report_vat_reply()
     {
         var data = new JsonObject { ["found"] = false, ["error"] = "regulated_vat_report_not_found" };

@@ -245,8 +245,12 @@ internal static class SyncVerify
 
     private static string Short(JsonNode? n) { string s = n?.ToJsonString() ?? "∅"; return s.Length > 80 ? s[..80] + "…" : s; }
 
-    /// <summary>Numbers by value (1532.20 = 1532.2), nested objects/arrays by their normalised parts, null = absent.</summary>
-    private static string Norm(JsonNode? n) => n switch
+    /// <summary>
+    /// Numbers by value (1532.20 = 1532.2) at the 15 significant digits a 1C number crosses COM with — 1C's double
+    /// `1777641415.6499999` and the stored `.65` are one value (the host's LegacyValue.OscriptNumber rule);
+    /// nested objects/arrays by their normalised parts, null = absent. Pure.
+    /// </summary>
+    internal static string Norm(JsonNode? n) => n switch
     {
         null => "",
         JsonObject o => "{" + string.Join(",", o.Where(kv => !kv.Key.StartsWith("__", StringComparison.Ordinal)).OrderBy(kv => kv.Key, StringComparer.Ordinal)
@@ -254,7 +258,7 @@ internal static class SyncVerify
         JsonArray a => "[" + string.Join(",", a.Select(Norm)) + "]",
         JsonValue v when v.GetValueKind() == System.Text.Json.JsonValueKind.Number &&
                          decimal.TryParse(v.ToJsonString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var d)
-            => (d / 1.000000000000000000000000000000000m).ToString(CultureInfo.InvariantCulture),
+            => ((decimal)(double)d / 1.000000000000000000000000000000000m).ToString(CultureInfo.InvariantCulture),
         JsonValue v when v.GetValueKind() == System.Text.Json.JsonValueKind.Null => "",
         _ => n.ToJsonString()
     };
