@@ -107,6 +107,74 @@ public sealed class SyncEngineTests : IDisposable
     /// a whole one; catalogs are never listed; a failed report is sent again on the next activation.
     /// </summary>
     [Fact]
+    public async Task ABaseOneCRefusesWaitsHalfAnHourAndSaysWhy()
+    {
+        // Wrong 1C version for the server: retried every few minutes it only hammers 1C (old 9b4220c).
+        _onec.FailWith = t => t == "Doc" ? new OneCTerminalException("version", "Различаются версии клиента и сервера (8.3.15.1565 - 8.3.18.1289)") : null;
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => db.Read(tx => tx.GetMeta(BaseSyncAgent.TerminalKey("b"))) == "version");
+        var until = SyncDb.ParseIso(db.Read(tx => tx.GetMeta(BaseSyncAgent.BackoffKey("b")))!);
+        Assert.True(until - DateTimeOffset.UtcNow > TimeSpan.FromMinutes(25));
+        Assert.Contains("version", host.Status()[0].LastError);
+    }
+
+    [Fact]
+    public async Task PagesTooBigShrinkAndAPoisonDocumentIsSteppedOver()
+    {
+        // Pages of more than 3 documents do not fit; document 5 cannot be read even alone (old afcaca7 / 9a865d3:
+        // the same 500-row page and the same document were retried forever and the tables after it never came).
+        _onec.TooBigAbove = 3;
+        string poison = FakeOneC.Guid(5);
+        _onec.Poison.Add(poison);
+        var target = new StubSyncTarget(StubMode.V3);
+        var (host, db) = Engine(target);
+        using var _ = db;
+        await Until(host, () => target.Count("conn", Doc.Table) == 11 && target.Count("conn", Acc.Table) == 12 &&
+                                (host.Status()[0].LastError ?? "").Contains(poison));
+        Assert.NotNull(db.Read(tx => tx.GetMeta(OneC.Sync.Snapshot.SnapshotRunner.ParkedKey("b", Doc.Table, poison))));
+        Assert.True(target.Coverage("conn", Doc.Table) is { Complete: false, DataFrom: null }, "coverage stays loading while a document is parked");
+        Assert.Contains(db.Read(tx => tx.PeekWork("b", 100)), w => w.ObjectKey == poison);  // retried on its own
+    }
+
+    [Fact]
+    public async Task PresenceSaysUnreachableWhenTheBaseCannotConnect()
+    {
+        // "Lazy mode lies": every base reported active, wrong password and all, and the cloud routed writes to it.
+        var target = new StubSyncTarget(StubMode.V3);
+        var db = SyncDb.Open(Path.Combine(_dir, "presence.db"));
+        using var _ = db;
+        var host = new SyncEngineHost(db, target, _onec, new[] { new BasePlan("b", false, _log, "conn", new[] { Cat }) },
+                                      new SyncBudgets { FeedPollActive = TimeSpan.Zero, FeedPollIdle = TimeSpan.Zero })
+        {
+            ReportStatusEvery = TimeSpan.FromMilliseconds(50),
+            Health = _ => (false, "3 connect failure(s) in a row")
+        };
+        host.Start();
+        await Until(host, () => target.Calls.Contains("status conn unreachable"));
+        Assert.DoesNotContain("status conn active", target.Calls);
+        await host.StopAsync();
+        Assert.Contains("status conn stopped", target.Calls);
+    }
+
+    [Theory]
+    [InlineData(500, 30_000, 250)]          // 30 s for a 15 s target: half
+    [InlineData(500, 2_000, 500)]           // fast but already at the default: stays
+    [InlineData(100, 2_000, 200)]           // fast: grows back, doubling
+    [InlineData(1, 600_000, 1)]             // never below one row
+    public void PageSizeFollowsWhatPagesCost(int size, int tookMs, int expected) =>
+        Assert.Equal(expected, OneC.Sync.Snapshot.SnapshotRunner.NextSize(size, TimeSpan.FromMilliseconds(tookMs), 500, TimeSpan.FromSeconds(15)));
+
+    [Theory]
+    [InlineData("Различаются версии клиента и сервера (8.3.15.1565 - 8.3.18.1289)")]
+    [InlineData("Different client and server versions (8.3.15.1565 - 8.3.18.1289)")]
+    [InlineData("Для работы с информационной базой требуется версия платформы 8.3.17 или выше")]
+    [InlineData("platform version 8.3.17 or above is required. Current version 8.3.15.1565")]
+    public void VersionMismatchIsAVersionErrorNotANetworkOne(string message) =>
+        Assert.Equal(OneC.Interop.ErrorCategory.Version, OneC.Interop.ErrorCategory.Classify(message));
+
+    [Fact]
     public async Task CoverageIsLoadingBeforeTheFirstRowAndTheRealReachAfter()
     {
         var target = new StubSyncTarget(StubMode.V3);

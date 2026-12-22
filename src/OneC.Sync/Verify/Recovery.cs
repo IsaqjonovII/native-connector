@@ -19,6 +19,10 @@ namespace OneC.Sync.Verify;
 public sealed class Recovery(SyncDb db, VerifyRunner verify)
 {
     public static string FallbackTurnKey(string baseId) => "fallback_next:" + baseId;
+    public static string FullDueKey(string baseId) => "fallback_full_due:" + baseId;
+
+    /// <summary>One table's full verify (with deletes) per this interval; the quick recent check runs every turn.</summary>
+    public static readonly TimeSpan FullRotationEvery = TimeSpan.FromMinutes(15);
 
     /// <summary>
     /// The mode a base starts in. Lost state (a quarantined sync.db) is Recovery for every base,
@@ -64,6 +68,20 @@ public sealed class Recovery(SyncDb db, VerifyRunner verify)
     {
         var candidates = tables.Where(t => t.Family is Families.Catalog or Families.Document or Families.Chart or Families.IndependentInfoRegister).ToList();
         if (candidates.Count == 0) return null;
+        bool recordedAny = tables.Any(x => Families.IsRecorded(x.Family));
+
+        // Every turn (A9): the recent documents of every document table — new ones reach the cloud within minutes,
+        // not after the full rotation reaches their table — and every catalog whose row count changed.
+        var now = db.Now.UtcDateTime;
+        var recentFrom = new DateTime(now.Year, now.Month, 1).AddMonths(-1);
+        foreach (var d in tables.Where(x => x.Family == Families.Document))
+            await verify.ScanRecentAsync(baseId, d, recentFrom, recordedAny && d.IsMovement, ct);
+        foreach (var c in tables.Where(x => x.Family == Families.Catalog))
+            if (await verify.CountChangedAsync(baseId, c, ct)) await verify.VerifyTableAsync(baseId, c, false, ct);
+
+        // The full rotation (deletes included) at its own, slower pace.
+        if (db.Read(tx => tx.GetMeta(FullDueKey(baseId))) is { } due && SyncDb.ParseIso(due) > db.Now) return null;
+        db.Write(tx => tx.SetMeta(FullDueKey(baseId), SyncDb.Iso(tx.Now + FullRotationEvery)));
         int turn = int.TryParse(db.Read(tx => tx.GetMeta(FallbackTurnKey(baseId))), out var n) ? n : 0;
         var t = candidates[turn % candidates.Count];
         bool recorded = tables.Any(x => Families.IsRecorded(x.Family));

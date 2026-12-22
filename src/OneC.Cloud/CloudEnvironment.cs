@@ -41,7 +41,10 @@ public sealed record CloudEnvironment(string Key, string Label, Uri ApiBase, Uri
     public static CloudEnvironment Find(string settingsDir, string? key) =>
         Available(settingsDir).FirstOrDefault(e => e.Key == key) ?? DevNext;
 
-    /// <summary><c>{ "label": "...", "apiBase": "...", "oneCBase": "..." }</c>. Plain http only on loopback.</summary>
+    /// <summary>
+    /// <c>{ "label": "...", "apiBase": "...", "oneCBase": "...", "next": true }</c>. Plain http only on loopback.
+    /// <c>"next": true</c> = a local AIBA Next stack (its BFF on this machine), signed in and synced like dev-next.
+    /// </summary>
     public static CloudEnvironment? Custom(string settingsDir)
     {
         string path = Path.Combine(settingsDir, "cloud.json");
@@ -54,7 +57,8 @@ public sealed record CloudEnvironment(string Key, string Label, Uri ApiBase, Uri
             var onec = Slash(r.GetProperty("oneCBase").GetString()!);
             if (!Allowed(api) || !Allowed(onec)) return null;
             string label = r.TryGetProperty("label", out var l) ? l.GetString() ?? "Custom" : "Custom";
-            return new CloudEnvironment("custom", label, api, onec);
+            bool next = r.TryGetProperty("next", out var n) && n.ValueKind == JsonValueKind.True;
+            return new CloudEnvironment("custom", label, api, onec, IsNext: next);
         }
         catch (Exception e) when (e is JsonException or KeyNotFoundException or UriFormatException or InvalidOperationException)
         {

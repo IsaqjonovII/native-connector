@@ -23,17 +23,22 @@ public sealed class VersionReadService
 
     public VersionReadService(SessionManager sessions) => _sessions = sessions;
 
-    public VersionPage Page(string baseName, string table, string? after, int limit, CancellationToken ct = default)
+    /// <param name="from">Documents only: the table's history window — older documents are not part of the sync, so
+    /// a scan that included them saw every one as new and re-queued it on every pass.</param>
+    public VersionPage Page(string baseName, string table, string? after, int limit, CancellationToken ct = default, DateTime? from = null)
     {
         var (managers, name) = Parse(table);
         if (limit is < 1 or > MaxLimit) throw new ArgumentOutOfRangeException(nameof(limit), limit, $"limit must be 1..{MaxLimit}");
         if (after is not null && !Guid.TryParse(after, out _)) throw new ArgumentException($"after '{after}' is not a GUID");
+        if (from is not null && managers != "Документы") throw new ArgumentException("'from' applies to documents only");
         return QueryKit.Healing(baseName, () => _sessions.Use(baseName, ctx =>
         {
             using var scope = new ComScope();
+            string? where = QueryKit.Join(after is null ? null : "Т.Ссылка > &after", from is null ? null : "Т.Дата >= &from");
             var q = QueryKit.NewQuery(ctx, scope,
                 $"ВЫБРАТЬ ПЕРВЫЕ {limit} Т.Ссылка КАК r, Т.ВерсияДанных КАК v ИЗ {table} КАК Т " +
-                (after is null ? "" : "ГДЕ Т.Ссылка > &after ") + "УПОРЯДОЧИТЬ ПО Т.Ссылка");
+                (where is null ? "" : "ГДЕ " + where + " ") + "УПОРЯДОЧИТЬ ПО Т.Ссылка");
+            if (from is { } f) QueryKit.SetParameter(ctx, q, "from", f);
             if (after is not null) QueryKit.SetParameter(ctx, q, "after", QueryKit.RefByGuid(ctx, scope, managers, name, after));
             var rows = Read(ctx, scope, q, ct);
             return new VersionPage(rows, rows.Count >= limit ? rows[^1].Id : null, ctx.SessionId);

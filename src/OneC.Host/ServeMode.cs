@@ -46,6 +46,21 @@ public static class ServeMode
         try { cfg = JsonSerializer.Deserialize<ServeConfig>(first) ?? throw new JsonException("null config"); }
         catch (Exception ex) { return Fatal("bad config: " + ex.Message, 4); }
 
+        // Pool events go to stderr as "POOL …" lines, which the supervisor logs (D55 follow-up). They are raised
+        // under the pool's lock, so a bounded queue and its own writer thread: a stalled reader never blocks the pool,
+        // a full queue drops events.
+        var poolEvents = new System.Collections.Concurrent.BlockingCollection<string>(1000);
+        var poolErr = new StreamWriter(Console.OpenStandardError(), new System.Text.UTF8Encoding(false)) { AutoFlush = true };
+        new Thread(() =>
+        {
+            foreach (var e in poolEvents.GetConsumingEnumerable())
+            {
+                try { poolErr.WriteLine("POOL " + e); }
+                catch (IOException) { }
+            }
+        }) { IsBackground = true, Name = "pool-log" }.Start();
+        PoolLog.Sink = e => poolEvents.TryAdd(e);
+
         SessionManager m;
         try
         {
@@ -56,6 +71,8 @@ public static class ServeMode
                 IdleTimeout = TimeSpan.FromSeconds(cfg.IdleTimeoutSeconds)
             });
             foreach (var b in cfg.Bases) m.Register(b);
+            // A configuration that changed under the sessions also outdates the cached table shapes.
+            m.BaseStale += SchemaCache.Forget;
         }
         catch (Exception ex) { return Fatal(ex.Message, 5, hostFatal: true); }
 

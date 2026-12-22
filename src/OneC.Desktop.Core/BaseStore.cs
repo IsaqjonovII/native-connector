@@ -50,25 +50,33 @@ public sealed class BaseStore
         Load();
     }
 
+    /// <summary>C6: why the list did not load cleanly (damaged, restored from the last good copy, unreadable); null = fine.</summary>
+    public string? LoadError { get; private set; }
+
+    /// <summary>C6: false while saving could write over a file nobody has a copy of (<see cref="Save"/> refuses).</summary>
+    public bool CanSave { get; private set; } = true;
+
+    private static List<StoredBase>? Parse(string text) => JsonSerializer.Deserialize<List<StoredBase>>(text);
+
+    /// <summary>
+    /// Never throws (it runs in the app's static initializer): a damaged file is kept as <c>bases.json.corrupt</c>
+    /// and the last good copy is used; an unreadable one blocks saving (<see cref="SafeJsonFile"/>).
+    /// </summary>
     public void Load()
     {
-        try
-        {
-            Bases = File.Exists(FilePath)
-                ? JsonSerializer.Deserialize<List<StoredBase>>(File.ReadAllText(FilePath)) ?? new()
-                : new();
-        }
-        catch (JsonException) { Bases = new(); }
+        var r = OneC.Cloud.SafeJsonFile.Load(FilePath, Parse);
+        Bases = r.Value ?? new();
+        LoadError = r.Error;
+        CanSave = r.CanSave;
+        if (r.Error is not null) DesktopLog.Write("bases: " + r.Error);
     }
 
     public void Save()
     {
+        if (!CanSave) throw new InvalidOperationException(LoadError ?? "The list of bases could not be read, so it is not saved over.");
         // One order everywhere: screens index rows by position in this list.
         Bases.Sort((a, c) => string.Compare(a.Name, c.Name, StringComparison.OrdinalIgnoreCase));
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        string tmp = FilePath + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(Bases, Json));
-        File.Move(tmp, FilePath, overwrite: true);          // never a half-written file
+        OneC.Cloud.SafeJsonFile.Save(FilePath, JsonSerializer.Serialize(Bases, Json), t => OneC.Cloud.SafeJsonFile.Parses(t, Parse));
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -261,17 +269,12 @@ public sealed class BaseStore
         return d;
     }
 
-    /// <summary>1C platform installs on this machine, newest first — for the version picker.</summary>
-    public static IReadOnlyList<string> InstalledPlatforms()
-    {
-        var list = new List<Version>();
-        foreach (var root in new[] { @"C:\Program Files\1cv8", @"C:\Program Files (x86)\1cv8" })
-        {
-            if (!Directory.Exists(root)) continue;
-            foreach (var d in Directory.GetDirectories(root))
-                if (Version.TryParse(Path.GetFileName(d), out var v) && File.Exists(Path.Combine(d, "bin", "comcntr.dll")))
-                    list.Add(v);
-        }
-        return list.Distinct().OrderByDescending(v => v).Select(v => v.ToString()).ToList();
-    }
+    /// <summary>
+    /// 1C platform installs on this machine, newest first — for the version picker. The engine's own list
+    /// (<see cref="OneC.Interop.PlatformCatalog"/>: default folders + Windows' installed programs), so the
+    /// picker never offers a version the engine can't load.
+    /// </summary>
+    public static IReadOnlyList<string> InstalledPlatforms() =>
+        OneC.Interop.PlatformCatalog.Discover().Select(i => Version.Parse(i.Version)).Distinct()
+            .OrderByDescending(v => v).Select(v => v.ToString()).ToList();
 }

@@ -15,14 +15,20 @@ namespace OneC.Sync.Engine;
 
 /// <summary>One base's configuration, as the engine runs it.</summary>
 /// <param name="LogDir">Its event-log directory; null = no readable feed (Fallback).</param>
-public sealed record BasePlan(string BaseId, bool IsFile, string? LogDir, string ConnectionId, IReadOnlyList<TablePlan> Tables);
+/// <param name="FullHistory">The first copy of every table takes its whole history (<see cref="HistoryWindow"/>).</param>
+public sealed record BasePlan(string BaseId, bool IsFile, string? LogDir, string ConnectionId, IReadOnlyList<TablePlan> Tables,
+                              bool FullHistory = false);
 
 public sealed record EngineOptions
 {
     /// <summary>D-1: a developer override for controlled tests only; never a user setting.</summary>
     public bool AllowWithOldConnector { get; init; }
     public TimeSpan PresenceCheckEvery { get; init; } = TimeSpan.FromMinutes(5);
-    public TimeSpan FallbackEvery { get; init; } = TimeSpan.FromMinutes(15);
+    /// <summary>
+    /// A base with no readable event log checks this often (recent documents + changed catalogs; the full rotation
+    /// keeps its 15 minutes). 4 min, not 5: idle sessions retire after 5, so a 5-min turn paid a cold connect each time.
+    /// </summary>
+    public TimeSpan FallbackEvery { get; init; } = TimeSpan.FromMinutes(4);
     public SnapshotOptions Snapshot { get; init; } = new();
 }
 
@@ -36,7 +42,8 @@ public sealed record EngineOptions
 public sealed class BaseSyncAgent : IBaseAgent
 {
     private readonly SyncDb _db;
-    private readonly BasePlan _plan;
+    private BasePlan _plan;                                  // its history windows decided on the first activation
+    private bool _windowsDecided;
     private readonly IBackendSyncTarget _target;
     private readonly IOneCReader _reader;
     private readonly UploadGate _gate;
@@ -57,6 +64,12 @@ public sealed class BaseSyncAgent : IBaseAgent
         {
             EnsureBase();
             if (!await PresenceAllowsAsync(a.Stop)) return;
+            if (!_windowsDecided)
+            {
+                // In the base's own activation, not at engine start: asking 1C can take a while on a file base.
+                _plan = await HistoryWindow.ResolveAsync(_db, _reader, _plan, DateTime.Today, a.Stop);
+                _windowsDecided = true;
+            }
             var caps = await _target.GetCapabilitiesAsync(a.Stop);
             var config = await _target.GetSyncConfigAsync(_plan.ConnectionId, a.Stop);
             var router = new OrgRouter(config);
@@ -105,8 +118,8 @@ public sealed class BaseSyncAgent : IBaseAgent
                 new DeadLetterService(_db).RetryDue(_plan.BaseId);
                 await parts.Executor.RunAsync(a);
             }
-            LastError = null;
-            _db.Write(tx => { tx.DeleteMeta(BackoffKey(_plan.BaseId)); tx.DeleteMeta(FailuresKey(_plan.BaseId)); });
+            LastError = ParkedSummary();
+            _db.Write(tx => { tx.DeleteMeta(BackoffKey(_plan.BaseId)); tx.DeleteMeta(FailuresKey(_plan.BaseId)); tx.DeleteMeta(TerminalKey(_plan.BaseId)); });
         }
         catch (OperationCanceledException) when (a.Stop.IsCancellationRequested) { }
         catch (SyncPausedException p) when (p.Outcome is Outcome.Auth or Outcome.Gone)
@@ -118,6 +131,18 @@ public sealed class BaseSyncAgent : IBaseAgent
         {
             SetMode(SyncModes.Paused, "config: " + e.Message);
             LastError = e.Message;
+        }
+        catch (OneCTerminalException e)
+        {
+            // Wrong 1C version, login or licence: no retry fixes it, so not every few minutes (the old Connector's
+            // wrong-version base respawned every 2 s and took the adapter down, 9b4220c). One try per
+            // TerminalRetryEvery picks up a fix (1C installed, password changed) without a restart.
+            LastError = $"1C refuses this base ({e.Category}): {e.Message}";
+            _db.Write(tx =>
+            {
+                tx.SetMeta(BackoffKey(_plan.BaseId), SyncDb.Iso(tx.Now + TerminalRetryEvery));
+                tx.SetMeta(TerminalKey(_plan.BaseId), e.Category);
+            });
         }
         catch (Exception e)
         {
@@ -173,6 +198,10 @@ public sealed class BaseSyncAgent : IBaseAgent
 
     /// <summary>A base whose last activation failed is not due before this time (<see cref="DbDemand"/>).</summary>
     public static string BackoffKey(string baseId) => "base_backoff_until:" + baseId;
+
+    /// <summary>Why 1C refuses the base (version | auth | license) while it waits for a fix; cleared by the next good run.</summary>
+    public static string TerminalKey(string baseId) => "base_terminal:" + baseId;
+    public static readonly TimeSpan TerminalRetryEvery = TimeSpan.FromMinutes(30);
     private static string FailuresKey(string baseId) => "base_failures:" + baseId;
 
     public static string FallbackDueKey(string baseId) => "fallback_due:" + baseId;
@@ -192,8 +221,39 @@ public sealed class BaseSyncAgent : IBaseAgent
 
     private IEnumerable<string> CoveragePartitions(TablePlan t, IPartitioner router) => t.IsMovement ? router.All : new[] { router.Shared };
 
-    private static TableCoverage FinalCoverage(TablePlan t) =>
-        t.From is { } from ? new TableCoverage(t.Table, from, false) : new TableCoverage(t.Table, null, true);
+    /// <summary>
+    /// The table's reach once copied — or still "loading" while a document the copy stepped over (parked, A3) is not
+    /// in the cloud yet and was parked less than <see cref="ParkedHoldsCoverage"/> ago: coverage that says "complete"
+    /// with a hole in it invites a duplicate. After that the reach is reported anyway and the base's status names
+    /// the parked documents, so one bad document cannot hold a whole table "loading" forever.
+    /// </summary>
+    private TableCoverage FinalCoverage(TablePlan t)
+    {
+        if (FreshParked(t).Count > 0) return TableCoverage.Loading(t.Table);
+        return t.From is { } from ? new TableCoverage(t.Table, from, false) : new TableCoverage(t.Table, null, true);
+    }
+
+    public static readonly TimeSpan ParkedHoldsCoverage = TimeSpan.FromHours(24);
+
+    /// <summary>Parked documents not in the cloud yet, said in the base's status; null when there are none.</summary>
+    private string? ParkedSummary()
+    {
+        string prefix = $"parked:{_plan.BaseId}:";
+        var open = _db.Read(tx => tx.MetaWithPrefix(prefix)
+            .Select(m => m.Key[prefix.Length..])
+            .Select(rest => (Table: rest[..rest.LastIndexOf(':')], Key: rest[(rest.LastIndexOf(':') + 1)..]))
+            .Where(x => tx.GetVersion(_plan.BaseId, x.Table, x.Key) is null).ToList());
+        return open.Count == 0 ? null
+            : $"{open.Count} document(s) could not be read in time even alone; they are retried on their own: " +
+              string.Join(", ", open.Take(5).Select(x => $"{x.Table} {x.Key}")) + (open.Count > 5 ? ", …" : "");
+    }
+
+    /// <summary>Parked documents of the table that are still not stored and were parked less than a day ago.</summary>
+    private List<string> FreshParked(TablePlan t) => _db.Read(tx =>
+        tx.MetaWithPrefix(Snapshot.SnapshotRunner.ParkedPrefix(_plan.BaseId, t.Table))
+          .Where(m => tx.GetVersion(_plan.BaseId, t.Table, m.Key[Snapshot.SnapshotRunner.ParkedPrefix(_plan.BaseId, t.Table).Length..]) is null &&
+                      tx.Now - SyncDb.ParseIso(m.Value.Split('|')[0]) < ParkedHoldsCoverage)
+          .Select(m => m.Key[Snapshot.SnapshotRunner.ParkedPrefix(_plan.BaseId, t.Table).Length..]).ToList());
 
     private async Task ReportCoverageAsync(TablePlan t, TableCoverage c, IPartitioner router, CancellationToken ct)
     {
@@ -298,11 +358,12 @@ public sealed class BaseSyncAgent : IBaseAgent
             });
             if (Covered(t))
             {
-                await ReportCoverageAsync(t, FinalCoverage(t), router, a.Stop);   // a failure leaves it pending: next activation sends it
+                var reach = FinalCoverage(t);                                      // reads the db: never inside a write
+                await ReportCoverageAsync(t, reach, router, a.Stop);   // a failure leaves it pending: next activation sends it
                 _db.Write(tx =>
                 {
                     tx.DeleteMeta(CoveragePendingKey(_plan.BaseId, t.Table));
-                    tx.SetMeta(CoverageSentKey(_plan.BaseId, t.Table), Describe(FinalCoverage(t)));
+                    tx.SetMeta(CoverageSentKey(_plan.BaseId, t.Table), Describe(reach));
                 });
             }
             // §11: drain the feed between tables so the cursor keeps up with the log during a long first sync.

@@ -60,19 +60,34 @@ public static class CatalogSchemas
     /// ЭтоГруппа exists only for ИерархияГруппИЭлементов. The old adapter probes with a query
     /// because ВидИерархии over COM does not compare to anything (main.os:8697); so do we.
     /// </summary>
-    private static bool SupportsFolders(SessionContext ctx, string catalog)
+    private static bool SupportsFolders(SessionContext ctx, string catalog) =>
+        DecideFolders(probe: () => Run(ctx, $"ВЫБРАТЬ ПЕРВЫЕ 1 ЭтоГруппа КАК g ИЗ Справочник.{catalog}"),
+                      control: () => Run(ctx, $"ВЫБРАТЬ ПЕРВЫЕ 1 Ссылка КАК r ИЗ Справочник.{catalog}"));
+
+    /// <summary>
+    /// D2: "no folders" only when the probe failed AND the same query without ЭтоГруппа worked. A probe that fails
+    /// for another reason (a lock, a timeout, a broken session) fails the control too, and that error propagates:
+    /// nothing is cached, so one transient blip no longer drops <c>isFolder</c> from every row for the cache TTL.
+    /// </summary>
+    internal static bool DecideFolders(Action probe, Action control)
     {
-        using var scope = new ComScope();
-        var q = scope.Track(Dispatch.Call(ctx.Connection, "NewObject", ctx.Error, "Запрос"), "Запрос");
-        Dispatch.Set(q, "Текст", $"ВЫБРАТЬ ПЕРВЫЕ 1 ЭтоГруппа КАК g ИЗ Справочник.{catalog}", ctx.Error);
         try
         {
-            scope.Add(Dispatch.Call(q, "Выполнить", ctx.Error), "РезультатЗапроса");
+            probe();
             return true;
         }
         catch (OneCException e) when (e.Layer == OneCLayer.Runtime)
         {
+            control();
             return false;
         }
+    }
+
+    private static void Run(SessionContext ctx, string text)
+    {
+        using var scope = new ComScope();
+        var q = scope.Track(Dispatch.Call(ctx.Connection, "NewObject", ctx.Error, "Запрос"), "Запрос");
+        Dispatch.Set(q, "Текст", text, ctx.Error);
+        scope.Add(Dispatch.Call(q, "Выполнить", ctx.Error), "РезультатЗапроса");
     }
 }

@@ -42,28 +42,63 @@ public static class AddInfobaseDialog
             bool taken = used.Contains(b.Name);
             baseBox.Items.Add(new ComboBoxItem { Content = taken ? $"{b.Name}  (already added)" : b.Name, Tag = b.Name, IsEnabled = !taken });
         }
-        var none = new TextBlock
-        {
-            TextWrapping = TextWrapping.Wrap,
-            Text = "No 1C base is connected on this computer yet. Connect one on the “1C connections” page first.",
-            Visibility = App.Bases.Bases.Count == 0 ? Visibility.Visible : Visibility.Collapsed
-        };
         var name = new TextBox { Header = "Name", PlaceholderText = "e.g. Kansler" };
         // Picking a base fills the name with it, as in the old form.
         baseBox.SelectionChanged += (_, _) => { if (baseBox.SelectedItem is ComboBoxItem { Tag: string n }) name.Text = n; };
         var busy = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
 
-        var form = new StackPanel { Spacing = 12, Width = 420, Children = { intro, provider, baseBox, none, name, busy, error } };
+        // Nothing connected on this computer yet: there is nothing to pick, so the form gives way to the
+        // same empty state the pages use (icon, title, one line, one button) and the button goes where a
+        // base gets connected — not an empty, disabled list that reads as broken.
+        bool noBases = App.Bases.Bases.Count == 0;
+        var connect = new Button
+        {
+            Content = "Connect a 1C base", HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 8, 0, 0),
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"]
+        };
+        var empty = new StackPanel
+        {
+            Spacing = 6, Margin = new Thickness(0, 12, 0, 8), HorizontalAlignment = HorizontalAlignment.Center,
+            Children =
+            {
+                new FontIcon
+                {
+                    Glyph = "", FontSize = 32, Margin = new Thickness(0, 0, 0, 4),
+                    Foreground = themeSource is null ? null : Controls.ThemeBrushes.Get(themeSource, "TextFillColorTertiaryBrush")
+                },
+                new TextBlock
+                {
+                    Text = "No 1C base on this computer yet", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap
+                },
+                new TextBlock
+                {
+                    Text = $"Connect your 1C base on this computer first, then add it to {company.Name} here.",
+                    FontSize = 14, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
+                    Foreground = themeSource is null ? null : Controls.ThemeBrushes.Get(themeSource, "TextFillColorSecondaryBrush")
+                },
+                connect
+            }
+        };
+
+        var form = noBases
+            ? new StackPanel { Spacing = 12, Width = 420, Children = { empty } }
+            : new StackPanel { Spacing = 12, Width = 420, Children = { intro, provider, baseBox, name, busy, error } };
         var dlg = new ContentDialog
         {
             XamlRoot = root,
             Title = "Add infobase",
             Content = new ScrollViewer { Content = form, MaxHeight = 560 },
-            PrimaryButtonText = "Add",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary,
-            IsPrimaryButtonEnabled = App.Bases.Bases.Count > 0,
+            // No base to add: no «Add» button at all, only a way out.
+            PrimaryButtonText = noBases ? "" : "Add",
+            CloseButtonText = noBases ? "Close" : "Cancel",
+            DefaultButton = noBases ? ContentDialogButton.None : ContentDialogButton.Primary,
             RequestedTheme = themeSource?.ActualTheme ?? ElementTheme.Default
+        };
+        connect.Click += (_, _) =>
+        {
+            dlg.Hide();
+            App.Window?.Go("connections");
         };
 
         void Fail(string text) { error.Text = text; error.Visibility = Visibility.Visible; }
@@ -83,6 +118,7 @@ public static class AddInfobaseDialog
                 dlg.IsPrimaryButtonEnabled = false;
                 busy.Visibility = Visibility.Visible;
                 string? version = await ConfigVersionAsync(baseName);
+                bool createdHere = true;
                 try
                 {
                     result = await App.Cloud.OneCCreateAsync(company.Id, recName, baseName, software, version);
@@ -90,15 +126,16 @@ public static class AddInfobaseDialog
                 catch (CloudException ex) when (ex.Status == 409)
                 {
                     // Same company + name + base already in AIBA: use it (old app, 1UZ path). Not
-                    // made here, so it gets no status heartbeat (D41).
+                    // made here, so it gets no status heartbeat (D41). Linked all the same: returning
+                    // before the link said «added» while the base kept copying to the test target.
                     var again = await App.Cloud.OneCListAsync(company.Id);
                     result = again.FirstOrDefault(r => r.Name == recName && r.OdataName.Equals(baseName, StringComparison.OrdinalIgnoreCase))
                              ?? throw new CloudException(409, "", "An infobase with this name already exists in this company.");
-                    return;
+                    createdHere = false;
                 }
                 if (App.Cloud.Session is { } s)
                     App.Links.Set(new CloudLink(s.Env, s.UserId, baseName, result.Id, company.Id, company.Name, result.Name,
-                                                result.OdataName, result.Provider, CreatedHere: true, DateTime.UtcNow));
+                                                result.OdataName, result.Provider, CreatedHere: createdHere, DateTime.UtcNow));
             }
             catch (CloudException ex) { Fail(ex.Message); args.Cancel = true; }
             catch (HttpRequestException ex) { Fail("The AIBA cloud is not reachable: " + ex.Message); args.Cancel = true; }

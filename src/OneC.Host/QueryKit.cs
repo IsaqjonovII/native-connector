@@ -86,6 +86,13 @@ internal static class QueryKit
     public static T Healing<T>(string baseName, Func<T> read)
     {
         try { return read(); }
+        catch (OneCException e) when (e.IsStaleConfig)
+        {
+            // The session was behind a dynamic configuration update; the pool has retired every session of the
+            // base, so one more try runs on a fresh one. Reads only — a write is never repeated here.
+            SchemaCache.Forget(baseName);
+            return read();
+        }
         catch (OneCException e) when (e.Layer == OneCLayer.Runtime)
         {
             SchemaCache.Forget(baseName);
@@ -111,6 +118,33 @@ internal static class TabularSections
     /// Every section present, empty ones as [] — the old by-id / batch document shape
     /// (main.os:8413). Otherwise a section key exists only when it has rows — the list shape.
     /// </param>
+    /// <summary>
+    /// Cells (lines × columns) of each document's tabular sections, by lower-case GUID, from ONE query over every
+    /// section — counted before any line is rendered, so a page can be sized by what it will cost. Documents
+    /// without lines are absent.
+    /// </summary>
+    public static Dictionary<string, long> CellsPerDocument(SessionContext ctx, ComScope scope, string table,
+                                                           IReadOnlyList<TabularShape> sections, object pageRefs)
+    {
+        var cells = new Dictionary<string, long>(StringComparer.Ordinal);
+        if (sections.Count == 0) return cells;
+        string sql = string.Join(" ОБЪЕДИНИТЬ ВСЕ ", sections.Select((ts, i) =>
+            $"ВЫБРАТЬ Т.Ссылка КАК r, {i} КАК s, КОЛИЧЕСТВО(*) КАК n ИЗ {table}.{ts.Name} КАК Т ГДЕ Т.Ссылка В (&refs) СГРУППИРОВАТЬ ПО Т.Ссылка"));
+        var query = QueryKit.NewQuery(ctx, scope, sql);
+        QueryKit.SetParameter(ctx, query, "refs", pageRefs);
+        var cursor = QueryKit.Execute(ctx, scope, query);
+        while (cursor.CallBool("Следующий", ctx.Error))
+        {
+            using var row = new ComScope();
+            var owner = row.Track(cursor.Get("r", ctx.Error), "Ссылка");
+            if (OneCValue.RefGuid(owner, ctx) is not { } id) continue;
+            int s = Convert.ToInt32(cursor.Get("s", ctx.Error));
+            long n = Convert.ToInt64(cursor.Get("n", ctx.Error));
+            cells[id] = cells.GetValueOrDefault(id) + n * (sections[s].Attributes.Count + 1);
+        }
+        return cells;
+    }
+
     public static void Load(SessionContext ctx, string table, IReadOnlyList<TabularShape> sections, object pageRefs,
                             IReadOnlyDictionary<string, Dictionary<string, object?>> byId, bool includeEmpty,
                             CancellationToken ct, RefBatch? batch = null)

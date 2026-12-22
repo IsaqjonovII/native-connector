@@ -25,6 +25,15 @@ public sealed class WriteService
     private readonly WriteGates _gates = new();
 
     public string CommentPrefix { get; }
+
+    /// <summary>Writes of the base inside their gate now (D55, resolve_not_landed evidence).</summary>
+    public int Running(string baseName) => _gates.Running(baseName);
+
+    /// <summary>Closes the base's write fence for a reconciliation (<see cref="WriteGates.Quiesce"/>).</summary>
+    public WriteGates.FenceHold Quiesce(string baseName, TimeSpan drain, CancellationToken ct) => _gates.Quiesce(baseName, drain, ct);
+
+    /// <summary>How long a reconciliation waits for the base's writes in flight to leave before it reports them.</summary>
+    public TimeSpan ReconcileDrain { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan GateTimeout { get; init; } = TimeSpan.FromMinutes(2);
 
     public WriteService(SessionManager sessions, string commentPrefix = "AIBA_")
@@ -202,10 +211,16 @@ public sealed class WriteService
 
     /// <summary>
     /// <paramref name="work"/> on a session of the base, inside this service's write gate for
-    /// <paramref name="kind"/> (D12) — the one gate set every writer of the host shares.
+    /// <paramref name="kind"/> (D12) — the one gate set every writer of the host shares. The waits share
+    /// one budget ending at <paramref name="waitUntilUtc"/> (default now + <see cref="GateTimeout"/>; a
+    /// caller that already waited on a marker stripe passes the same instant), and a deadline that fires
+    /// before <paramref name="work"/> starts is Busy, never Timeout (W3, <see cref="WriteWait"/>).
     /// </summary>
-    internal T RunGated<T>(string baseName, WriteKind kind, CancellationToken ct, Func<SessionContext, T> work) =>
-        _gates.Run(_sessions.GetBase(baseName), kind, GateTimeout, () => _sessions.Use(baseName, work, ct), ct);
+    internal T RunGated<T>(string baseName, WriteKind kind, CancellationToken ct, Func<SessionContext, T> work,
+                           DateTime? waitUntilUtc = null) =>
+        WriteWait.Gated(_gates, _sessions.GetBase(baseName), kind, WriteWait.Cap(waitUntilUtc ?? DateTime.UtcNow + GateTimeout),
+                        start => _sessions.Use(baseName, ctx => start.TryStart(ct) ? work(ctx) : throw new OperationCanceledException(ct), ct),
+                        ct);
 
     private static object? FindNewestPosted(SessionContext ctx, ComScope scope, string docType)
     {
@@ -249,7 +264,7 @@ public sealed class WriteService
         // on it gives Неопределено rather than an error.
         var obj = Dispatch.Call(r, "ПолучитьОбъект", ctx.Error);
         if (obj is null || !Marshal.IsComObject(obj))
-            throw OneCException.Host($"{docType} {refGuid} not found", ctx.Error, op, docType);
+            throw OneCException.Host($"{docType} {refGuid} not found", ctx.Error, op, docType, notFound: OneCException.MissingObject);
         scope.Add(obj, "object");
         return obj;
     }

@@ -102,6 +102,32 @@ public sealed class SyncCommandRunnerTests
         Assert.False(CommandRunner.InReadScope("5bb83281-5dff-11f0-bc58-00155de37007", read));  // the old Connector's rows
     }
 
+    /// <summary>GPT A: a catalog's write schema rides the refresh as <c>schema:catalog:&lt;name&gt;</c>, with the
+    /// configuration revision it was read at; one gone from the base is reconciled away, one not asked is kept.</summary>
+    [Fact]
+    public void ACatalogSchemaIsAMetadataRowOfItsOwnKey()
+    {
+        var snap = JsonNode.Parse("""
+            { "configurationVersion": "1.3.17.05",
+              "catalogs": [ { "name": "ДоговорыКонтрагентов", "synonym": "Договоры", "hasCode": true, "hasOwner": true,
+                              "attributes": [ { "name": "Владелец", "dataType": "AnyRef" }, { "name": "ВалютаВзаиморасчетов", "dataType": "CatalogRef.Валюты" } ],
+                              "tabularSections": [] } ],
+              "missing": [ "catalog:Нет" ] }
+            """)!.AsObject();
+        var schemas = CommandRunner.MetadataRows(snap, [], DateTimeOffset.UnixEpoch, "kan").Single(t => t.Table == CommandRunner.SchemaTable).Rows;
+        var row = Assert.Single(schemas).Value;
+        Assert.Equal("schema:catalog:ДоговорыКонтрагентов", Assert.Single(schemas).Key);
+        Assert.Equal("1.3.17.05", (string?)row["configurationVersion"]);
+        Assert.True((bool)row["schema"]!["hasOwner"]!);
+        Assert.Null(row["documentName"]);                                                        // never read as a document:
+        Assert.Null(row["schema"]!["name"]);                                                     // readers fall back to schema.name
+        Assert.Equal("CatalogRef.Валюты", (string?)row["schema"]!["attributes"]![1]!["dataType"]);
+        var read = CommandRunner.ReadNamespaces(snap, []);
+        Assert.True(CommandRunner.InReadScope("schema:catalog:ДоговорыКонтрагентов", read));
+        Assert.True(CommandRunner.InReadScope("schema:catalog:Нет", read));                    // asked for and gone
+        Assert.False(CommandRunner.InReadScope("schema:catalog:БанковскиеСчета", read));       // not asked: kept
+    }
+
     [Theory]
     [InlineData("1.0.0", "1.1.0", true)]
     [InlineData("1.1.0", "1.1.0", false)]
@@ -111,7 +137,9 @@ public sealed class SyncCommandRunnerTests
 
     [Fact]
     public void TheCapabilitiesAreTheContractsAndOnlyThose()
-        => Assert.Equal(new[] { "body.autofill", "body.fillFromBasis", "body.strict", "metadata.refresh", "read.v1", "write.v2" }, CommandRunner.Capabilities.Order());
+        => Assert.Equal(new[] { "adapter.read.v1", "body.autofill", "body.createSpec", "body.createdRefs", "body.duplicateGuard", "body.duplicateGuard.rows", "body.fillFromBasis", "body.fillFromBasis.verify", "body.fitText", "body.resolvedRefs", "body.strict", "command.v2",
+                                "document.validate", "metadata.catalogs", "metadata.refresh", "read.v1", "write.v2" },
+                        CommandRunner.Capabilities.Order(StringComparer.Ordinal));
 
     [Fact]
     public void MetadataRowsHaveStableKeysAndTheReadersShapes()
@@ -144,5 +172,7 @@ public sealed class SyncCommandRunnerTests
         Assert.False(NextBackend.Allowed(new Uri("https://next.aiba.uz/"), NextBackend.AllowedHosts(null)));     // production needs the config
         Assert.False(NextBackend.Allowed(new Uri("http://dev-next.aiba.uz/"), hosts));                          // never plain http
         Assert.False(NextBackend.Allowed(new Uri("https://evil.example/"), hosts));
+        Assert.True(NextBackend.Allowed(new Uri("http://127.0.0.1:18031/"), NextBackend.AllowedHosts(null)));    // a local AIBA Next stack
+        Assert.False(NextBackend.Allowed(new Uri("http://192.168.0.102:18031/"), NextBackend.AllowedHosts(null))); // plain http off this machine
     }
 }

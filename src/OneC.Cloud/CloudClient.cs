@@ -148,60 +148,116 @@ public sealed class CloudClient : IDisposable
 
     /// <summary>
     /// After a 401 from another service (backend/1c called by the sync engine): one refresh of the
-    /// current access token. False when there is no session or the refresh was refused.
+    /// current access token. False when there is no session, the refresh was refused, or the cloud did
+    /// not answer (<see cref="RefreshAccessOutcomeAsync"/> tells those apart).
     /// </summary>
-    public Task<bool> RefreshAccessAsync(CancellationToken ct = default) =>
-        Session is { } s ? RefreshAsync(s.AccessToken, ct) : Task.FromResult(false);
+    public async Task<bool> RefreshAccessAsync(CancellationToken ct = default) =>
+        await RefreshAccessOutcomeAsync(ct) == RefreshOutcome.Refreshed;
 
-    private async Task<bool> RefreshAsync(string staleAccess, CancellationToken ct)
+    /// <summary>
+    /// The same refresh, with why it failed: <see cref="RefreshOutcome.Refused"/> = the session is over (sign in
+    /// again); <see cref="RefreshOutcome.Unavailable"/> = AIBA did not answer properly (5xx, 429, network,
+    /// timeout): the tokens are kept and the next 401 tries again.
+    /// </summary>
+    public Task<RefreshOutcome> RefreshAccessOutcomeAsync(CancellationToken ct = default) =>
+        Session is { } s ? RefreshAsync(s.AccessToken, ct) : Task.FromResult(RefreshOutcome.Refused);
+
+    /// <summary>Did the last refresh fail only because AIBA was not reachable (the session is kept)?</summary>
+    public bool CloudUnreachable { get; private set; }
+
+    /// <summary>
+    /// C1 (old connector fb18336): only a 400 or 401 from <c>/auth/refresh</c> ends the session. A 5xx, a 429, a
+    /// network error or a timeout keeps the tokens — a gateway blip or a backend restart must not sign out every
+    /// Connector in the fleet. Pure; unit-tested.
+    /// </summary>
+    public static bool RefreshRefused(HttpStatusCode status) => status is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized;
+
+    // The refresh token the cloud refused: never POSTed again (each one would look like an attack to its rate limiter).
+    private string? _refusedRefresh;
+
+    private async Task<RefreshOutcome> RefreshAsync(string staleAccess, CancellationToken ct)
     {
         await _refreshGate.WaitAsync(ct);
         FileStream? crossProcess = null;
+        bool ended = false;
         try
         {
             var s = Session;
-            if (s is null) return false;
-            if (s.AccessToken != staleAccess) return true;              // another call already refreshed
+            if (s is null) return RefreshOutcome.Refused;
+            if (s.AccessToken != staleAccess) return RefreshOutcome.Refreshed;   // another call already refreshed
             // The sync engine (another process) uses the same session: one refresh at a time, and
             // whoever comes second takes the tokens the first one stored (AIBA Next spends a refresh
             // token on use — sending it twice would end the session).
             crossProcess = await LockAsync(Path.Combine(_store.Dir, "session.lock"), ct);
             var stored = _store.Load(Env.Key);
             // Signed out (or another user signed in) meanwhile, in the other process: this session is over.
-            if (stored is null || stored.UserId != s.UserId) return false;
+            if (stored is null || stored.UserId != s.UserId) return RefreshOutcome.Refused;
             if (stored.AccessToken != staleAccess)
             {
                 Session = stored;
-                return true;
+                CloudUnreachable = false;
+                return RefreshOutcome.Refreshed;
             }
+            if (s.RefreshToken.Length == 0 || s.RefreshToken == _refusedRefresh) return RefreshOutcome.Refused;
             using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(Env.ApiBase, "auth/refresh"))
             {
                 Content = JsonContent.Create(new { refresh_token = s.RefreshToken })
             };
             req.Headers.Add("X-Device-Id", _deviceId);
             using var resp = await _http.SendAsync(req, ct);
-            if (!resp.IsSuccessStatusCode) return false;
+            if (!resp.IsSuccessStatusCode)
+            {
+                if (!RefreshRefused(resp.StatusCode))
+                {
+                    CloudUnreachable = true;
+                    return RefreshOutcome.Unavailable;
+                }
+                // Refused: the session is over for every process on this data folder. Forget it here too
+                // (the stored copy is still the one refused — checked under the lock above), so no process
+                // presents the dead token again.
+                _refusedRefresh = s.RefreshToken;
+                _store.Clear();
+                Session = null;
+                CloudUnreachable = false;
+                ended = true;
+                return RefreshOutcome.Refused;
+            }
             var body = await ReadJson(resp, ct);
             if (Env.IsNext)
             {
-                if (NextSession(body, s) is not { } fresh || fresh.UserId != s.UserId) return false;
+                // A 2xx without a usable session is a broken answer, not a refusal: keep the tokens.
+                if (NextSession(body, s) is not { } fresh || fresh.UserId != s.UserId) { CloudUnreachable = true; return RefreshOutcome.Unavailable; }
                 Session = fresh;
             }
             else
             {
-                if (body?["access_token"]?.GetValue<string>() is not { Length: > 0 } access) return false;
+                if (body?["access_token"]?.GetValue<string>() is not { Length: > 0 } access) { CloudUnreachable = true; return RefreshOutcome.Unavailable; }
                 string refresh = body["refresh_token"]?.GetValue<string>() is { Length: > 0 } r ? r : s.RefreshToken;
                 Session = s with { AccessToken = access, RefreshToken = refresh };
             }
             _store.Save(Session);
-            return true;
+            CloudUnreachable = false;
+            return RefreshOutcome.Refreshed;
         }
-        catch (HttpRequestException) { return false; }
+        catch (HttpRequestException) { CloudUnreachable = true; return RefreshOutcome.Unavailable; }
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested) { CloudUnreachable = true; return RefreshOutcome.Unavailable; }
         finally
         {
             crossProcess?.Dispose();
             _refreshGate.Release();
+            if (ended) SessionEnded?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    /// <summary>
+    /// The cloud (or the sync engine, which shares this session) refused the session: tell the user and sign out.
+    /// No-op when already signed out.
+    /// </summary>
+    public void EndSession()
+    {
+        if (Session is null) return;
+        SessionEnded?.Invoke(this, EventArgs.Empty);
+        SignOut();
     }
 
     /// <summary>An exclusive lock shared by every process on this data folder (the file stays; only the open handle locks).</summary>
@@ -229,9 +285,13 @@ public sealed class CloudClient : IDisposable
             var body = await ReadJson(resp, ct);
             if (resp.StatusCode == HttpStatusCode.Unauthorized && attempt == 0)
             {
-                if (await RefreshAsync(s.AccessToken, ct)) continue;
-                SessionEnded?.Invoke(this, EventArgs.Empty);
-                SignOut();
+                var outcome = await RefreshAsync(s.AccessToken, ct);
+                if (outcome == RefreshOutcome.Refreshed) continue;
+                // C1: AIBA not answering is not the end of the session — keep the tokens, say so, try again later.
+                if (outcome == RefreshOutcome.Unavailable)
+                    throw new CloudException(503, "cloud_unreachable", CloudException.Friendly(503, "cloud_unreachable"));
+                if (Session is not null) EndSession();
+                else SignOut();                                          // the refresh already said SessionEnded
                 throw new CloudException(401, "auth.session_ended", CloudException.Friendly(401, "auth.invalid_refresh_token"));
             }
             if (!resp.IsSuccessStatusCode) throw Error(resp.StatusCode, body);
@@ -318,6 +378,101 @@ public sealed class CloudClient : IDisposable
         catch (CloudException ex) when (ex.Status is 404 or 410) { }
     }
 
+    /// <summary>
+    /// The tables AIBA wants synced for this infobase, as 1C names: <c>GET /onec/{id}/sync-tables/effective</c> — the
+    /// stored list, else the module's defaults for the base's software and revision. A module without that route
+    /// (404) is asked <c>GET /onec/{id}/sync-tables</c>: the stored list only, empty when none is set (the app's
+    /// own defaults then apply).
+    /// </summary>
+    public async Task<List<string>> OneCSyncTablesAsync(string oneCId, CancellationToken ct = default)
+    {
+        string id = Uri.EscapeDataString(oneCId);
+        JsonNode? body;
+        try { body = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, new Uri(Env.OneCBase, $"onec/{id}/sync-tables/effective")), ct); }
+        catch (CloudException ex) when (ex.Status == 404)
+        {
+            body = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, new Uri(Env.OneCBase, $"onec/{id}/sync-tables")), ct);
+        }
+        return (body?["tables"] as JsonArray ?? new JsonArray())
+               .Select(t => OneCRecord.Str(t?["table"])).Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t!).ToList();
+    }
+
+    /// <summary>One base's answer of <see cref="DeviceConfigAsync"/>: its new stamp and its tables, as 1C names.</summary>
+    public sealed record BaseConfig(string Stamp, string Source, List<string> Tables);
+
+    /// <summary>What <see cref="DeviceConfigAsync"/> got back: only the bases whose stamp changed, the ones AIBA refused,
+    /// and the device stamp for all the bases asked (what the lease answers as <c>configStamp</c>).</summary>
+    public sealed record DeviceConfig(Dictionary<string, BaseConfig> Changed, List<string> Refused, string ConfigStamp);
+
+    /// <summary>
+    /// <c>POST /api/sync/v1/devices/{device}/config</c> with the stamp this app holds per base (<c>""</c> = none): the
+    /// answer has only the bases whose table list changed since. Null when the module has no such route (an older
+    /// module, 404): the caller then asks each base with <see cref="OneCSyncTablesAsync"/>.
+    /// </summary>
+    public async Task<DeviceConfig?> DeviceConfigAsync(IReadOnlyDictionary<string, string> stamps, CancellationToken ct = default)
+    {
+        var bases = new JsonObject();
+        foreach (var (id, stamp) in stamps) bases[id] = stamp;
+        JsonNode? body;
+        try
+        {
+            body = await SendAsync(() => new HttpRequestMessage(HttpMethod.Post,
+                new Uri(Env.Root, $"api/sync/v1/devices/{Uri.EscapeDataString(DeviceId.Get())}/config"))
+            {
+                Content = new StringContent(new JsonObject { ["bases"] = bases }.ToJsonString(), System.Text.Encoding.UTF8, "application/json")
+            }, ct);
+        }
+        catch (CloudException ex) when (ex.Status is 404 or 405) { return null; }
+        return ParseDeviceConfig(body);
+    }
+
+    /// <summary>The <see cref="DeviceConfigAsync"/> answer. Pure; unit-tested.</summary>
+    public static DeviceConfig ParseDeviceConfig(JsonNode? body)
+    {
+        var changed = new Dictionary<string, BaseConfig>(StringComparer.Ordinal);
+        foreach (var (id, v) in body?["bases"] as JsonObject ?? new JsonObject())
+        {
+            if (v is not JsonObject o || OneCRecord.Str(o["stamp"]) is not { Length: > 0 } stamp) continue;
+            var tables = (o["tables"] as JsonArray ?? new JsonArray())
+                .Select(t => OneCRecord.Str(t?["table"])).Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t!).ToList();
+            changed[id] = new BaseConfig(stamp, OneCRecord.Str(o["source"]) ?? "", tables);
+        }
+        var refused = (body?["refused"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+            .Select(r => OneCRecord.Str(r["oneCId"])).Where(s => !string.IsNullOrEmpty(s)).Select(s => s!).ToList();
+        return new DeviceConfig(changed, refused, OneCRecord.Str(body?["configStamp"]) ?? "");
+    }
+
+    // ---------------- 1C writes: the base's write path ----------------
+
+    /// <summary>
+    /// <c>GET /onec-writes/bases/{id}/health?companyId=</c>: the base's write path (<c>relay</c> — live through the
+    /// Tauri Connector; <c>native</c> — this app, live or queued), its writer and how fresh its lease is.
+    /// </summary>
+    public Task<JsonNode?> WriteHealthAsync(string oneCId, string companyId, CancellationToken ct = default) =>
+        SendAsync(() => new HttpRequestMessage(HttpMethod.Get, new Uri(Env.ApiBase,
+            $"onec-writes/bases/{Uri.EscapeDataString(oneCId)}/health?companyId={Uri.EscapeDataString(companyId)}")), ct);
+
+    /// <summary>
+    /// <c>PUT /onec-writes/bases/{id}/write-path</c> (tenant admin): move the base's writes to <paramref name="path"/>
+    /// (<c>relay</c> | <c>native</c>). A refusal throws <see cref="CloudException"/>; when AIBA's preflight said no
+    /// (409), its <c>Body</c> holds the <c>checks</c> that failed — nothing was switched.
+    /// </summary>
+    public Task<JsonNode?> SetWritePathAsync(string oneCId, string companyId, string path, string? writer, CancellationToken ct = default)
+    {
+        if (path is not ("relay" or "native")) throw new ArgumentException("path must be relay or native", nameof(path));
+        return SendAsync(() => new HttpRequestMessage(HttpMethod.Put, new Uri(Env.ApiBase, $"onec-writes/bases/{Uri.EscapeDataString(oneCId)}/write-path"))
+        {
+            Content = JsonContent.Create(new { companyId = int.TryParse(companyId, out int c) ? c : 0, path, writer })
+        }, ct);
+    }
+
+    /// <summary>The base's write path from a health answer, either spelling (<c>v2</c> / <c>old</c> before the rename).</summary>
+    public static string WritePathOf(JsonNode? health) => OneCRecord.Str(health?["writePath"]) switch
+    {
+        "native" or "v2" => "native",
+        _ => "relay"
+    };
+
     /// <summary><c>PATCH /onec/connection/{id} {status}</c> — active | inactive | running.</summary>
     public Task PatchStatusAsync(string oneCId, string status, CancellationToken ct = default) =>
         SendAsync(() => new HttpRequestMessage(HttpMethod.Patch, new Uri(Env.OneCBase, $"onec/connection/{Uri.EscapeDataString(oneCId)}"))
@@ -341,7 +496,7 @@ public sealed class CloudClient : IDisposable
         string code = "";
         if (body?["errors"] is JsonArray errs && errs.Count > 0) code = OneCRecord.Str(errs[0]?["message"]) ?? "";
         else if (body?["detail"] is { } d) code = d.GetValueKind() == JsonValueKind.String ? d.GetValue<string>() : "";
-        return new CloudException((int)status, code, CloudException.Friendly((int)status, code));
+        return new CloudException((int)status, code, CloudException.Friendly((int)status, code)) { Body = body };
     }
 
     /// <summary>The <c>sub</c> claim of a JWT, without verifying it (the server does that).</summary>

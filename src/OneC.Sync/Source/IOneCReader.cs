@@ -42,7 +42,11 @@ public static class Families
 /// <param name="From">Documents and periodic registers: history before this date is not synced (null = all).</param>
 /// <param name="RefreshEvery">Independent information registers (D-6): at most one refresh per this interval
 /// (null = as soon as an event asks). Per table, never one global constant.</param>
-public sealed record TablePlan(string Table, string Name, string Family, bool IsMovement, DateTime? From = null, TimeSpan? RefreshEvery = null);
+/// <param name="MonthsBack">Documents and periodic registers: when set and <paramref name="From"/> is not, the window is
+/// chosen at the table's first copy (<see cref="OneC.Sync.Engine.HistoryWindow"/>): the whole history for a small base,
+/// else this many months back from the newest date in 1C.</param>
+public sealed record TablePlan(string Table, string Name, string Family, bool IsMovement, DateTime? From = null, TimeSpan? RefreshEvery = null,
+                               int? MonthsBack = null);
 
 public sealed record SourcePage(List<JsonObject> Rows, bool HasMore, string? NextCursorDate = null, int NextSkip = 0,
                                 string? NextAfter = null, string? NextKey = null, int? NextLine = null);
@@ -105,10 +109,49 @@ public interface IOneCReader
     /// </summary>
     Task<ReferrerHits> ReferrersAsync(string baseId, TablePlan catalog, string id, IReadOnlyList<TablePlan> targets, CancellationToken ct) =>
         Task.FromResult(new ReferrerHits(new List<(string, string)>(), false));
+
+    /// <summary>
+    /// The newest date of a document type (Дата) or periodic register (Период) before <paramref name="before"/>;
+    /// null for an empty table. A reader that cannot tell answers null (the window then counts back from today).
+    /// </summary>
+    Task<DateTime?> LatestDateAsync(string baseId, TablePlan t, DateTime before, CancellationToken ct) =>
+        Task.FromResult<DateTime?>(null);
+
+    /// <summary>
+    /// The next document at this position — id, date, version only (no attributes, no lines), so it answers even when
+    /// reading that document whole times out: how a page that fails at one row finds which row to step over.
+    /// Null: this reader cannot tell.
+    /// </summary>
+    Task<(string Id, string Date, string? Version)?> PeekDocumentAsync(string baseId, string document, string? cursorDate, int skip,
+                                                                     DateTime? from, DateTime? to, CancellationToken ct) =>
+        Task.FromResult<(string, string, string?)?>(null);
+
+    /// <summary>
+    /// Which of these ids (lower-case GUIDs, ≤ 10 000) still exist in 1C — asked before a verify pass deletes what its
+    /// scan did not see: a truncated or rights-limited read looks exactly like a mass deletion. The default reads the
+    /// objects; a reader with a narrow route answers from versions only.
+    /// </summary>
+    async Task<IReadOnlySet<string>> ExistingAsync(string baseId, TablePlan t, IReadOnlyList<string> ids, CancellationToken ct) =>
+        (await ByIdsAsync(baseId, t, ids, ct)).Select(r => ((string)r["id"]!).ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
 }
 
 /// <param name="Truncated">More referrers exist than one search returns; the rest keep the old name until they change.</param>
 public sealed record ReferrerHits(List<(string Table, string Id)> Hits, bool Truncated);
 
+/// <summary>A page read took too long or its answer did not fit one frame: read fewer rows from the same position.</summary>
+public sealed class OneCPageTooBigException(string message) : Exception(message);
+
 /// <summary>The table itself is missing in 1C (renamed, removed, other configuration): a config problem, not a delete.</summary>
 public sealed class OneCMetadataMissingException(string message) : Exception(message);
+
+/// <summary>
+/// 1C refuses the base for a reason no retry fixes by itself — wrong 1C version for the server or file base, wrong
+/// user or password, no licence (<see cref="Category"/>: version | auth | license). The base waits
+/// <see cref="Engine.BaseSyncAgent.TerminalRetryEvery"/> between tries instead of every few minutes, with the reason
+/// shown; installing the right 1C or fixing the login is picked up by the next try.
+/// </summary>
+public sealed class OneCTerminalException(string category, string message) : Exception(message)
+{
+    public string Category { get; } = category;
+    public static bool IsTerminal(string? category) => category is "version" or "auth" or "license";
+}

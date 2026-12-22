@@ -46,6 +46,9 @@ public sealed record OneCRecord(string Id, string Name, string OdataName, string
     };
 }
 
+/// <summary>How a token refresh ended (C1): only <see cref="Refused"/> ends the session.</summary>
+public enum RefreshOutcome { Refreshed, Refused, Unavailable }
+
 /// <summary>
 /// A failed cloud call, with the backend's own code (e.g. <c>auth.password_incorrect</c>) and a
 /// message a person can act on. The old app showed the raw i18n key (spec §1); this one doesn't.
@@ -54,6 +57,8 @@ public sealed class CloudException : Exception
 {
     public int Status { get; }
     public string Code { get; }
+    /// <summary>The error answer itself, when there was one (e.g. a refused write-path switch carries its checks).</summary>
+    public System.Text.Json.Nodes.JsonNode? Body { get; init; }
 
     public CloudException(int status, string code, string message) : base(message)
     {
@@ -67,6 +72,7 @@ public sealed class CloudException : Exception
         "auth.password_incorrect" => "Wrong password.",
         "auth.invalid_phone_number" => "This phone number is not valid. Write it with the country code, e.g. +998 90 123 45 67.",
         "auth.invalid_refresh_token" or "auth.session_logged_out" => "Your session has ended. Sign in again.",
+        "cloud_unreachable" => "AIBA is unreachable right now. You are still signed in; the app tries again on its own.",
         _ when status == 429 => "Too many attempts. Wait a minute and try again.",
         _ when status == 401 => "Your session has ended. Sign in again.",
         _ when status == 403 => "Your account has no access to this.",

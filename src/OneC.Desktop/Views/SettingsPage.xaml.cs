@@ -19,6 +19,7 @@ public sealed partial class SettingsPage : Page
         BackgroundToggle.IsOn = App.RunInBackground;
         AwakeToggle.IsOn = App.KeepAwake;
         NotifyToggle.IsOn = App.NotificationsOn;
+        FullHistoryToggle.IsOn = App.FullHistoryAll;
         _loading = false;
         ShowNotifyState();
         // Back from Windows Settings: show the new state without leaving the page.
@@ -69,5 +70,29 @@ public sealed partial class SettingsPage : Page
         if (!_loading) App.KeepAwake = AwakeToggle.IsOn;
     }
 
+    /// <summary>Every base's first copy takes all history; the engine restarts so tables not copied yet follow it.</summary>
+    private async void FullHistory_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        App.FullHistoryAll = FullHistoryToggle.IsOn;
+        await App.RestartSupervisorAsync();
+    }
+
     private void Browse_Click(object sender, RoutedEventArgs e) => App.Window?.Go("browse");
+
+    /// <summary>C7: the logs zip on the desktop, shown selected in Explorer.</summary>
+    private void SaveLogs_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string zip = App.SaveSupportLogs();
+            LogsText.Text = "Saved: " + zip;
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{zip}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            LogsText.Text = "Could not save the logs: " + ex.Message;
+            App.Log("support logs: " + ex.Message);
+        }
+    }
 }

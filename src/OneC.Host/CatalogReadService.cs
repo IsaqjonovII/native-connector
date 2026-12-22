@@ -79,7 +79,7 @@ public sealed class CatalogReadService
 
         return QueryKit.Healing(baseName, () => _sessions.Use(baseName, ctx =>
             ReadOne(ctx, catalog, id, withTabular: true, ct, withVersion)
-            ?? throw OneCException.Host($"Справочник.{catalog} {id} not found", ctx.Error, "catalog", catalog), ct));
+            ?? throw OneCException.Host($"Справочник.{catalog} {id} not found", ctx.Error, "catalog", catalog, notFound: OneCException.MissingObject), ct));
     }
 
     /// <summary>One element on the caller's session, or null. <paramref name="withTabular"/>
@@ -235,10 +235,24 @@ public sealed class CatalogReadService
         int i = 0;
         foreach (var (key, value) in filters)
         {
-            string field = key == OwnerInnFilter ? "Владелец.ИНН" : key;
+            string field = key switch
+            {
+                OwnerInnFilter => "Владелец.ИНН",
+                "deletionMark" => "ПометкаУдаления",
+                "isFolder" => "ЭтоГруппа",
+                "code" => "Код",
+                "name" => "Наименование",
+                _ => key
+            };
             ReadService.ValidateIdentifier(field, "filter");
+            // Query-string values arrive as text: "false" compared with a Boolean attribute, or "2026-01-01" with a
+            // Date one, matched nothing — 0 rows and no error (old f26ff3f fixed documents only). Cast as the document
+            // filters do; numbers stay text (a code like "000123" is text).
+            object? v = value;
+            if (field is "ПометкаУдаления" or "ЭтоГруппа" or "Предопределенный" && v is string sb) v = DocumentFilters.ParseBool(sb);
+            if (v is string sd && DocumentFilters.LooksLikeIsoDate(sd) && DocumentFilters.TryParseIsoDate(sd) is { } parsed) v = parsed;
             string p = "f" + i++;
-            list.Add(($"{field} = &{p}", p, value));
+            list.Add(($"{field} = &{p}", p, v));
         }
         return list;
     }

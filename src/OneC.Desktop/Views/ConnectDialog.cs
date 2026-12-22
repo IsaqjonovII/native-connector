@@ -27,7 +27,28 @@ public static class ConnectDialog
             Style = (Style)Application.Current.Resources["MetricLabelStyle"], TextWrapping = TextWrapping.Wrap,
             Text = (isServer ? "Server base · " : "File base · ") + location
         };
-        var user = new TextBox { Header = "1C user", PlaceholderText = "e.g. Administrator", Text = existing?.User ?? old?.User ?? "" };
+        // The 1C users this computer has signed in to this base with (1C's own login history), the saved
+        // login, the old Connector's — the newest first, already chosen. Then 1C's full user list joins in,
+        // the one 1C's login window shows, when the base is on a web server (OneCUsers). Pick or type.
+        var known = new System.Collections.ObjectModel.ObservableCollection<string>(new[] { existing?.User, old?.User }
+            .Concat(launcher is null ? Array.Empty<string>() : LauncherBases.RecentUsers(launcher))
+            .Where(u => !string.IsNullOrWhiteSpace(u)).Select(u => u!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase));
+        var user = new ComboBox
+        {
+            Header = "1C user", IsEditable = true, HorizontalAlignment = HorizontalAlignment.Stretch,
+            PlaceholderText = known.Count > 0 ? "Pick a user or type one" : "e.g. Administrator",
+            ItemsSource = known
+        };
+        if (known.Count > 0) user.SelectedIndex = 0;
+        if (launcher is not null)
+            _ = Task.Run(() => OneCUsers.FromServerAsync(launcher)).ContinueWith(t =>
+            {
+                if (t.Result.Count == 0) return;
+                foreach (var n in t.Result)
+                    if (!known.Contains(n, StringComparer.OrdinalIgnoreCase)) known.Add(n);
+                user.PlaceholderText = "Pick a user or type one";
+            }, TaskScheduler.FromCurrentSynchronizationContext());
         var pwd = new PasswordBox
         {
             Header = "Password",
@@ -37,15 +58,23 @@ public static class ConnectDialog
         var noPwd = new CheckBox { Content = "No password" };
         noPwd.Checked += (_, _) => pwd.IsEnabled = false;
         noPwd.Unchecked += (_, _) => pwd.IsEnabled = true;
-        var version = new TextBox
-        {
-            Header = "1C version (optional)", PlaceholderText = "e.g. 8.3.15.1565",
-            Text = existing?.PlatformVersion ?? old?.Version ?? ""
-        };
+        // The 1C versions installed here (the engine's own list), «Automatic» first. Nothing to type.
+        var installs = BaseStore.InstalledPlatforms();
+        var version = new ComboBox { Header = "1C version", HorizontalAlignment = HorizontalAlignment.Stretch };
+        version.Items.Add(new ComboBoxItem { Content = "Automatic", Tag = "" });
+        foreach (var v in installs) version.Items.Add(new ComboBoxItem { Content = v, Tag = v });
+        // Only this app's own saved version is preselected. The old Connector's comVersion can be stale (khanchapan
+        // kept 8.3.18 after the base moved to 8.3.27, and 8.3.18 then signs in and hangs), so a new connect starts
+        // on Automatic, which retries with the version 1C names when it is the wrong one.
+        string? saved = existing?.PlatformVersion;
+        version.SelectedItem = version.Items.OfType<ComboBoxItem>().FirstOrDefault(i => saved is { Length: > 0 } && (string)i.Tag == saved)
+                               ?? version.Items[0];
         var versionHelp = new TextBlock
         {
             Style = (Style)Application.Current.Resources["MetricLabelStyle"], TextWrapping = TextWrapping.Wrap,
-            Text = "Usually leave it empty: the right version is found and saved automatically."
+            Text = installs.Count == 0
+                ? "No 1C is installed on this computer (none with its COM connector). Install 1C:Enterprise first."
+                : "Automatic finds the version this base needs and saves it. Pick one only if 1C asks for it."
         };
         var busy = new StackPanel { Spacing = 6, Visibility = Visibility.Collapsed };
         var busyText = new TextBlock { Style = (Style)Application.Current.Resources["MetricLabelStyle"], TextWrapping = TextWrapping.Wrap };
@@ -72,13 +101,26 @@ public static class ConnectDialog
         void Fail(string text) { error.Text = text; error.Visibility = Visibility.Visible; }
 
         StoredBase? result = null;
+        string trying = "";
+        var started = DateTime.UtcNow;
+        // The check can take minutes on a file base: count the seconds so the dialog never looks frozen.
+        var ticker = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        ticker.Tick += (_, _) =>
+        {
+            int s = (int)(DateTime.UtcNow - started).TotalSeconds;
+            busyText.Text = $"Connecting to 1C {trying}… {s} s" +
+                            (s >= 20 ? "\n1C is still opening the base. The first open of a copied base can take a few minutes." : "");
+        };
         dlg.PrimaryButtonClick += async (sender, args) =>
         {
             var deferral = args.GetDeferral();
+            started = DateTime.UtcNow;
+            ticker.Start();
             try
             {
                 error.Visibility = Visibility.Collapsed;
-                string login = user.Text.Trim();
+                // Typed text, else the picked item (an editable ComboBox may not mirror a pick into Text).
+                string login = (user.Text is { Length: > 0 } typedUser ? typedUser : user.SelectedItem as string ?? "").Trim();
                 if (login.Length == 0) { Fail("Enter the 1C user."); args.Cancel = true; return; }
                 string password = noPwd.IsChecked == true ? ""
                     : pwd.Password.Length == 0 && existing is not null ? SavedPassword(existing) : pwd.Password;
@@ -96,16 +138,21 @@ public static class ConnectDialog
                 dlg.IsPrimaryButtonEnabled = false;
                 busy.Visibility = Visibility.Visible;
                 var installed = BaseStore.InstalledPlatforms().ToList();
-                string ver = version.Text.Trim() is { Length: > 0 } typed ? typed : DefaultVersion(installed);
+                string ver = (version.SelectedItem as ComboBoxItem)?.Tag is string { Length: > 0 } picked ? picked : DefaultVersion(installed);
                 var tried = new List<string>();
                 while (true)
                 {
                     tried.Add(ver);
+                    trying = ver;
                     busyText.Text = $"Connecting to 1C {ver}…";
                     JsonElement r;
                     // A file base can stall for minutes in 1C's own engine (MIGRATION_STATUS 5.7).
+                    // C10: the same login the engine already uses for this base is checked on the engine's own
+                    // session (no second process on the base); anything else by a one-shot probe that is never killed.
+                    bool sameAsHosted = existing is not null && existing.User == login && existing.PlatformVersion == ver
+                                        && password == SavedPassword(existing);
                     using (var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
-                        r = await App.Supervisor.ProbeAsync(name, b.ConnectionString(password), ver, cts.Token);
+                        r = await App.Supervisor.CheckAsync(name, b.ConnectionString(password), ver, sameAsHosted, cts.Token);
                     if (r.GetProperty("ok").GetBoolean())
                     {
                         b.PasswordProtected = BaseStore.Protect(password);
@@ -122,10 +169,17 @@ public static class ConnectDialog
                     return;
                 }
             }
-            catch (OperationCanceledException) { Fail("1C did not answer within 2 minutes. Try again, or check the base in 1C itself."); args.Cancel = true; }
+            catch (OperationCanceledException)
+            {
+                Fail($"1C {trying} did not answer within 2 minutes. The check goes on in the background (it is not stopped " +
+                     "by force, which could damage the base); Save again later to see its answer. If the base opens in 1C " +
+                     "itself with another version, pick that version once this check has ended.");
+                args.Cancel = true;
+            }
             catch (InvalidOperationException ex) { Fail(ex.Message); args.Cancel = true; }
             finally
             {
+                ticker.Stop();
                 busy.Visibility = Visibility.Collapsed;
                 dlg.IsPrimaryButtonEnabled = true;
                 deferral.Complete();
@@ -154,9 +208,11 @@ public static class ConnectDialog
     /// </summary>
     private static string? WantedVersion(string message, List<string> installed, List<string> tried)
     {
-        var named = Regex.Matches(message, @"\d+\.\d+\.\d+\.\d+").Select(x => x.Value).Where(v => !tried.Contains(v)).ToList();
+        // 1C names a version with 3 or 4 parts ("8.3.17 or above" from a file base): a 3-part one means any build of it.
+        var named = Regex.Matches(message, @"\d+\.\d+\.\d+(?:\.\d+)?").Select(x => x.Value).Where(v => !tried.Contains(v)).ToList();
         if (named.Count == 0) return null;
-        if (named.FirstOrDefault(installed.Contains) is { } exact) return exact;
+        if (named.Select(n => installed.Where(i => !tried.Contains(i)).LastOrDefault(i => i == n || i.StartsWith(n + ".", StringComparison.Ordinal)))
+                 .FirstOrDefault(i => i is not null) is { } exact) return exact;
         bool orAbove = Regex.IsMatch(message, "or (above|higher|later)|или выше|и выше", RegexOptions.IgnoreCase);
         if (!orAbove) return null;
         var min = Version.Parse(named[0]);
@@ -165,7 +221,8 @@ public static class ConnectDialog
 
     private static string Friendly(string code, string message, List<string> installed)
     {
-        var named = Regex.Matches(message, @"\d+\.\d+\.\d+\.\d+").Select(x => x.Value).FirstOrDefault(v => !installed.Contains(v));
+        var named = Regex.Matches(message, @"\d+\.\d+\.\d+(?:\.\d+)?").Select(x => x.Value)
+                         .FirstOrDefault(v => !installed.Any(i => i == v || i.StartsWith(v + ".", StringComparison.Ordinal)));
         bool versionError = named is not null && (message.Contains("верси", StringComparison.OrdinalIgnoreCase) ||
                                                   message.Contains("version", StringComparison.OrdinalIgnoreCase));
         if (versionError) return $"This base needs 1C {named}, which is not installed on this computer. 1C said: {message}";

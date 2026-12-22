@@ -22,8 +22,11 @@ public sealed record BaseSyncStatus(string BaseId, string Mode, string? Reason, 
 /// One configured table, for the base's sync screen. <see cref="State"/>: missing (not in this 1C),
 /// waiting (first copy not started), copying (first copy running), synced.
 /// </summary>
+/// <param name="History">How far back the table goes: <c>all</c>, a date (<c>2025-10-01</c>), or null while not decided yet
+/// (<see cref="HistoryWindow"/>; catalogs and charts are always <c>all</c>).</param>
 public sealed record TableSyncStatus(string Table, string Family, string State, string? Missing,
-                                     long Rows, long CopiedSoFar, long Pending, int Failed, DateTimeOffset? LastSentAt);
+                                     long Rows, long CopiedSoFar, long Pending, int Failed, DateTimeOffset? LastSentAt,
+                                     string? History = null);
 
 /// <summary>
 /// The sync engine as the Supervisor runs it: one <see cref="SyncDb"/>, one global scheduler, one
@@ -105,27 +108,56 @@ public sealed class SyncEngineHost : IDisposable
         }
     }
 
-    private async Task ReportStatusAsync(string state, CancellationToken ct)
+    /// <summary>
+    /// The base as 1C sees it, for presence (the old Connector's "lazy mode lies": every base reported active, wrong
+    /// password and all — the cloud then routed writes to bases that could not connect). Null: healthy. The supervisor
+    /// fills it from its hosts (host up, connect failures, breaker); null when no one does.
+    /// </summary>
+    public Func<string, (bool Reachable, string? Error)>? Health { get; init; }
+
+    /// <summary>The state to report for a base: why 1C refuses it (version / auth), unreachable, or active.</summary>
+    private (string State, string? Error) StateOf(BasePlan p)
     {
-        foreach (var p in _plans.Values)
-        {
-            try
-            {
-                var r = await _target.ReportStatusAsync(new BaseStatus(p.ConnectionId, state, null, null, _agents[p.BaseId].LastError), ct);
-                if (!r.Ok) Console.Error.WriteLine($"status {p.BaseId}: {r.Outcome} {r.Message}");
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception e) { Console.Error.WriteLine($"status {p.BaseId}: {e.Message}"); }
-        }
+        string? error = _agents[p.BaseId].LastError;
+        string? terminal = _db.Read(tx => tx.GetMeta(BaseSyncAgent.TerminalKey(p.BaseId)));
+        if (terminal is "version") return ("paused_version", error);
+        if (terminal is "auth") return ("paused_auth", error);
+        if (terminal is "license") return ("unreachable", error);
+        if (Health?.Invoke(p.BaseId) is { Reachable: false } h) return ("unreachable", h.Error ?? error);
+        return ("active", error);
     }
 
-    public async Task StopAsync()
+    private async Task ReportStatusAsync(string state, CancellationToken ct)
+    {
+        // In parallel (16 at a time): one by one, 350 bases took 30 s+ per round (old d4886ad), and the backend
+        // demotes a base after 180 s without a report.
+        try
+        {
+            await Parallel.ForEachAsync(_plans.Values, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct }, async (p, c) =>
+            {
+                try
+                {
+                    var (s, error) = state == "active" ? StateOf(p) : (state, _agents[p.BaseId].LastError);
+                    var r = await _target.ReportStatusAsync(new BaseStatus(p.ConnectionId, s, null, null, error), c);
+                    if (!r.Ok) Console.Error.WriteLine($"status {p.BaseId}: {r.Outcome} {r.Message}");
+                }
+                catch (OperationCanceledException) when (c.IsCancellationRequested) { }
+                catch (Exception e) { Console.Error.WriteLine($"status {p.BaseId}: {e.Message}"); }
+            });
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    /// <param name="reportStopped">False for a reload (hot-apply): the bases go on at once under the new engine, so
+    /// telling the backend "stopped" would flip every base offline for nothing.</param>
+    public async Task StopAsync(bool reportStopped = true)
     {
         _stop.Cancel();
         if (_loop is not null) await _loop;
         if (_heartbeat is not null)
         {
             await _heartbeat;
+            if (!reportStopped) return;
             using var quick = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await ReportStatusAsync("stopped", quick.Token);                       // offline now, not after the backend's timeout
         }
@@ -170,8 +202,11 @@ public sealed class SyncEngineHost : IDisposable
                 string state = missing is not null ? "missing" : done ? "synced" : s?.SnapshotStarted == true ? "copying" : "waiting";
                 // Movements sent with their recorder are not counted per row: their first copy's count stands in.
                 long rows = s is null ? 0 : s.Rows > 0 ? s.Rows : s.SnapshotRows;
+                string? history = t.From is { } f ? f.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
+                                : t.MonthsBack is null ? "all"
+                                : tx.GetMeta(HistoryWindow.Key(baseId, t.Table)) is { } w ? (w.Length == 0 ? "all" : w) : null;
                 return new TableSyncStatus(t.Table, t.Family, state, missing, rows, s?.SnapshotRows ?? 0,
-                                           s?.Pending ?? 0, s?.Failed ?? 0, s?.LastSentAt);
+                                           s?.Pending ?? 0, s?.Failed ?? 0, s?.LastSentAt, history);
             }).ToList();
         });
     }
