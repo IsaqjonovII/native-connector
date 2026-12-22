@@ -27,7 +27,7 @@
             </Button>
             <StackPanel Grid.Column="1">
                 <TextBlock x:Name="BaseTitle" Text="Sync" Style="{StaticResource PageTitleStyle}" TextTrimming="CharacterEllipsis" />
-                <TextBlock Style="{StaticResource PageSubtitleStyle}" TextWrapping="Wrap"
+                <TextBlock x:Name="TargetNote" Style="{StaticResource PageSubtitleStyle}" TextWrapping="Wrap"
                            Text="For now sync copies to a test target on this computer. Nothing is sent to AIBA yet." />
             </StackPanel>
             <Button x:Name="PauseButton" Grid.Column="2" VerticalAlignment="Top" Margin="0,8,0,0" Click="Pause_Click" Visibility="Collapsed" MinWidth="110">
@@ -88,12 +88,18 @@
 
         <Grid x:Name="TablesTitle" Grid.Row="4" Visibility="Collapsed">
             <TextBlock Text="Tables" Style="{StaticResource SectionTitleStyle}" VerticalAlignment="Center" />
-            <Button x:Name="AddTableButton" HorizontalAlignment="Right" Click="AddTable_Click" AutomationProperties.Name="Add tables">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <FontIcon Glyph="&#xE710;" FontSize="14" />
-                    <TextBlock Text="Add table" />
-                </StackPanel>
-            </Button>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="16">
+                <!-- This base only; Settings has the same switch for every base. Off: the engine decides (HistoryWindow). -->
+                <ToggleSwitch x:Name="FullHistorySwitch" OnContent="Full history" OffContent="Full history" MinWidth="0"
+                              VerticalAlignment="Center" Toggled="FullHistory_Toggled" AutomationProperties.Name="Full history on first copy"
+                              ToolTipService.ToolTip="First copy of each table takes all its history. Off: everything for a base under 100 000 rows, else the last 3 months of 1C's own data. Tables already copied stay as they are." />
+                <Button x:Name="AddTableButton" Click="AddTable_Click" AutomationProperties.Name="Add tables">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE710;" FontSize="14" />
+                        <TextBlock Text="Add table" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
         </Grid>
         <Border x:Name="TablesPanel" Grid.Row="5" Style="{StaticResource PanelStyle}" Padding="0" Visibility="Collapsed">
             <c:ResultTable x:Name="Table" EmptyText="No tables are set up for this base." />

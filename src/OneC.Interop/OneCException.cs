@@ -47,6 +47,28 @@ public sealed class OneCException : Exception
     public bool IsSessionFatal { get; init; }
     public bool IsHostFatal { get; init; }
 
+    /// <summary>
+    /// Set only where "it does not exist" is known for certain: <c>object</c> (the table exists, this GUID does not),
+    /// <c>metadata</c> (no such table in the configuration), <c>base</c> (no such base registered here). Null for
+    /// everything else. Never derived from message text: a file base that is briefly unreachable
+    /// ("1Cv8.1CD not found") read as "table missing" switched the table off and reported it complete.
+    /// </summary>
+    public string? NotFound { get; init; }
+
+    /// <summary>
+    /// The session fell behind the base's configuration (a dynamic update applied while it was open): 1C answers
+    /// "Ошибка при выполнении файловой операции 'v8srvr://…/Config/&lt;uuid&gt;.2'" to every write and many reads until
+    /// the session is reopened — the old Connector's daily bank-write failure (06627e3). Session-fatal.
+    /// </summary>
+    public bool IsStaleConfig { get; init; }
+
+    public static bool LooksLikeStaleConfig(string message) =>
+        message.Contains("v8srvr:", StringComparison.OrdinalIgnoreCase) && message.Contains("/Config/", StringComparison.OrdinalIgnoreCase);
+
+    public const string MissingObject = "object";
+    public const string MissingMetadata = "metadata";
+    public const string MissingBase = "base";
+
     public OneCException(string message) : base(message) { }
 
     public string Describe() =>
@@ -94,16 +116,18 @@ public sealed class OneCException : Exception
             // Connection errors only, like the old adapter: its "not found" → network rule would
             // mislabel a query's "Table not found" as a network fault.
             Category = layer == OneCLayer.Connector ? ErrorCategory.Classify(msg) : ErrorCategory.Unknown,
-            IsSessionFatal = global::OneC.Interop.Hr.IsSessionFatal(hr),
+            IsStaleConfig = LooksLikeStaleConfig(msg),
+            IsSessionFatal = global::OneC.Interop.Hr.IsSessionFatal(hr) || LooksLikeStaleConfig(msg),
             IsHostFatal = global::OneC.Interop.Hr.IsHostFatal(hr)
         };
     }
 
     public static OneCException Host(string message, ErrorContext ctx, string op,
                                      string member = "", Exception? inner = null, int hr = 0,
-                                     string category = ErrorCategory.Unknown, bool retryable = false)
+                                     string category = ErrorCategory.Unknown, bool retryable = false, string? notFound = null)
         => new(message)
         {
+            NotFound = notFound,
             Hr = hr != 0 ? hr : (inner?.HResult ?? 0),
             Layer = OneCLayer.Host,
             Operation = op,

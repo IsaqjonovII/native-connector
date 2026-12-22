@@ -252,6 +252,18 @@ public class CloudTests : IAsyncLifetime
         File.WriteAllText(Path.Combine(_dir, "cloud.json"),
             JsonSerializer.Serialize(new { label = "Stub", apiBase = "http://127.0.0.1:5/api/v1", oneCBase = "http://127.0.0.1:5/api/v2" }));
         Assert.Equal("Stub", CloudEnvironment.Custom(_dir)!.Label);
-        Assert.Equal(CloudEnvironment.Prod, CloudEnvironment.Find(_dir, null));
+        Assert.False(CloudEnvironment.Custom(_dir)!.IsNext);
+        Assert.Equal(CloudEnvironment.DevNext, CloudEnvironment.Find(_dir, null));
+    }
+
+    [Fact]
+    public void ACustomEnvironmentCanBeALocalAibaNextStack()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Path.Combine(_dir, "cloud.json"),
+            JsonSerializer.Serialize(new { label = "Local next", apiBase = "http://127.0.0.1:18031/api/v2", oneCBase = "http://127.0.0.1:18031/api/v2/1c", next = true }));
+        var env = CloudEnvironment.Custom(_dir)!;
+        Assert.True(env.IsNext);
+        Assert.Equal(new Uri("http://127.0.0.1:18031/"), env.Root);
     }
 }

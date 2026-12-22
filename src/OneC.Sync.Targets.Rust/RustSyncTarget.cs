@@ -15,6 +15,10 @@ public interface IRustCredential
     Task<string> GetAsync(CancellationToken ct);
     /// <summary>Called after a 401: true when a new credential is available for one retry.</summary>
     Task<bool> RefreshAsync(CancellationToken ct);
+
+    /// <summary>The last refresh failed only because AIBA did not answer (5xx, network): the session is kept, so the
+    /// 401 is a passing outage, not "sign in again".</summary>
+    bool RefreshUnavailable => false;
 }
 
 public sealed class ServiceSecretCredential(string secret) : IRustCredential
@@ -24,11 +28,13 @@ public sealed class ServiceSecretCredential(string secret) : IRustCredential
     public Task<bool> RefreshAsync(CancellationToken ct) => Task.FromResult(false);
 }
 
-public sealed class BearerCredential(Func<CancellationToken, Task<string>> get, Func<CancellationToken, Task<bool>>? refresh = null) : IRustCredential
+public sealed class BearerCredential(Func<CancellationToken, Task<string>> get, Func<CancellationToken, Task<bool>>? refresh = null,
+                                     Func<bool>? unavailable = null) : IRustCredential
 {
     public void Apply(HttpRequestMessage request, string token) => request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
     public Task<string> GetAsync(CancellationToken ct) => get(ct);
     public Task<bool> RefreshAsync(CancellationToken ct) => refresh?.Invoke(ct) ?? Task.FromResult(false);
+    public bool RefreshUnavailable => unavailable?.Invoke() ?? false;
 }
 
 /// <summary>One stored row as the verification read returns it (RUST_SYNC_CONTRACT §4.8).</summary>
@@ -338,25 +344,69 @@ public sealed class RustSyncTarget(HttpClient http, IRustCredential credential, 
 
     /// <param name="LeaseToken">Handed out with this lease only; the report must quote it (another caller, or this
     /// Connector after the lease ran out and was handed on, is refused <c>lease_not_held</c>).</param>
-    public sealed record LeasedCommand(string CommandId, string Kind, string Partition, JsonObject Payload, int Attempt, string LeaseToken);
+    /// <param name="WriteId">Set for a write v2 step (WRITE_V2_CONTRACT.md §3): every outcome of it is reported,
+    /// a retryable one too, so the module can tell a write that never started from one that may have landed.</param>
+    /// <param name="Row">The lease row as received, untrusted (its payload still attached). The typed command contract
+    /// (<c>OneC.Ipc.CommandEnvelope</c>) is parsed from it, so a v2 envelope's extra fields and a malformed payload reach
+    /// the validation instead of being coerced away here; null for a command built by hand (tests).</param>
+    public sealed record LeasedCommand(string CommandId, string Kind, string Partition, JsonObject Payload, int Attempt, string LeaseToken,
+                                       string? WriteId = null, JsonObject? Row = null);
 
-    /// <summary>The next commands of this connection, oldest first, leased to this Connector for <paramref name="leaseSeconds"/>.</summary>
-    public async Task<IReadOnlyList<LeasedCommand>> LeaseCommandsAsync(int max, int leaseSeconds, CancellationToken ct)
-    {
-        byte[] body = WriteBody(w => { w.WriteNumber("max", max); w.WriteNumber("leaseSeconds", leaseSeconds); });
-        var (r, json) = await SendAsync(HttpMethod.Post, $"{Base}/commands/lease", body, ct);
-        if (!r.Ok) throw new InvalidOperationException($"lease: {r.Outcome} {r.Message}");
-        return (json?["commands"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
-            .Select(c => new LeasedCommand((string)c["commandId"]!, (string)c["kind"]!, (string)c["partition"]!,
-                                           (JsonObject)c["payload"]!.DeepClone(), (int?)c["attempt"] ?? 1,
-                                           (string?)c["leaseToken"] ?? "")).ToList();
-    }
+    /// <summary>This Connector as a write v2 lease names it: what it runs, which machine, which build.</summary>
+    public sealed record ConnectorIdentity(IReadOnlyList<string> Capabilities, string Machine, string AppVersion);
 
-    public async Task<TargetResult> ReportCommandAsync(LeasedCommand c, bool succeeded, JsonNode? result, JsonNode? error, CancellationToken ct)
+    /// <summary>The lowest Connector version the module still serves (null = no floor), from the last lease answer.</summary>
+    public string? MinConnectorVersion { get; private set; }
+
+    /// <summary>The next commands of this connection, oldest first, leased to this Connector for <paramref name="leaseSeconds"/>.
+    /// Without <paramref name="identity"/> the module hands out no write v2 step (an old Connector's lease).</summary>
+    public async Task<IReadOnlyList<LeasedCommand>> LeaseCommandsAsync(int max, int leaseSeconds, CancellationToken ct, ConnectorIdentity? identity = null)
     {
         byte[] body = WriteBody(w =>
         {
-            w.WriteString("state", succeeded ? "succeeded" : "failed");
+            w.WriteNumber("max", max);
+            w.WriteNumber("leaseSeconds", leaseSeconds);
+            if (identity is null) return;
+            w.WriteStartArray("capabilities");
+            foreach (var c in identity.Capabilities) w.WriteStringValue(c);
+            w.WriteEndArray();
+            w.WriteStartObject("device");
+            w.WriteString("machine", identity.Machine);
+            w.WriteString("appVersion", identity.AppVersion);
+            w.WriteEndObject();
+        });
+        var (r, json) = await SendAsync(HttpMethod.Post, $"{Base}/commands/lease", body, ct);
+        if (!r.Ok) throw new InvalidOperationException($"lease: {r.Outcome} {r.Message}");
+        MinConnectorVersion = (string?)json?["minConnectorVersion"];
+        return (json?["commands"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()
+            .Select(c => ReadLeased(c)).OfType<LeasedCommand>().ToList();
+    }
+
+    /// <summary>
+    /// A lease row as a <see cref="LeasedCommand"/>, without trusting its types: a field of the wrong type becomes its
+    /// default here and is refused with a reason by the command contract's validation (the <see cref="LeasedCommand.Row"/> keeps
+    /// the original) — one bad row never throws away the commands leased with it. A row with no usable
+    /// <c>commandId</c> is dropped: nothing could be reported for it.
+    /// </summary>
+    public static LeasedCommand? ReadLeased(JsonObject row, string? defaultPartition = null)
+    {
+        static string? S(JsonNode? n) => n is JsonValue v && v.TryGetValue(out string? s) ? s : null;
+        static int? I(JsonNode? n) => n is JsonValue v && v.TryGetValue(out int i) ? i : null;
+        if (S(row["commandId"]) is not { Length: > 0 } id) return null;
+        return new LeasedCommand(id, S(row["kind"]) ?? "", S(row["partition"]) ?? defaultPartition ?? "",
+                                 row["payload"] as JsonObject ?? new JsonObject(), I(row["attempt"]) ?? 1, S(row["leaseToken"]) ?? "",
+                                 S(row["writeId"]), row);
+    }
+
+    public Task<TargetResult> ReportCommandAsync(LeasedCommand c, bool succeeded, JsonNode? result, JsonNode? error, CancellationToken ct) =>
+        ReportCommandAsync(c, succeeded ? "succeeded" : "failed", result, error, ct);
+
+    /// <param name="state"><c>succeeded</c> | <c>failed</c> | <c>retry</c> (write v2 steps only: "try again later").</param>
+    public async Task<TargetResult> ReportCommandAsync(LeasedCommand c, string state, JsonNode? result, JsonNode? error, CancellationToken ct)
+    {
+        byte[] body = WriteBody(w =>
+        {
+            w.WriteString("state", state);
             w.WriteString("leaseToken", c.LeaseToken);
             w.WritePropertyName("result");
             if (result is null) w.WriteNullValue(); else result.WriteTo(w);
@@ -364,6 +414,20 @@ public sealed class RustSyncTarget(HttpClient http, IRustCredential credential, 
             if (error is null) w.WriteNullValue(); else error.WriteTo(w);
         });
         var (r, _) = await SendAsync(HttpMethod.Post, $"{Base}/commands/{Uri.EscapeDataString(c.CommandId)}/result", body, ct);
+        return r;
+    }
+
+    /// <summary>
+    /// IPC_CONTRACT.md §9: a typed command's ack or progress note (<c>CommandAck</c> / <c>CommandProgress</c> JSON) on
+    /// <c>POST …/commands/{id}/events</c>, with the lease token. The Connector's local base name never leaves the computer.
+    /// </summary>
+    public async Task<TargetResult> PostCommandEventAsync(LeasedCommand c, JsonObject evt, CancellationToken ct)
+    {
+        var o = (JsonObject)evt.DeepClone();
+        o.Remove("base");
+        o["leaseToken"] = c.LeaseToken;
+        var (r, _) = await SendAsync(HttpMethod.Post, $"{Base}/commands/{Uri.EscapeDataString(c.CommandId)}/events",
+                                     System.Text.Encoding.UTF8.GetBytes(o.ToJsonString()), ct);
         return r;
     }
 
@@ -425,6 +489,9 @@ public sealed class RustSyncTarget(HttpClient http, IRustCredential credential, 
             {
                 string text = await resp.Content.ReadAsStringAsync(ct);
                 if (resp.StatusCode == HttpStatusCode.Unauthorized && attempt == 0 && await credential.RefreshAsync(ct)) continue;
+                // The refresh failed only because AIBA did not answer: a passing outage (retried), not "sign in again".
+                if (resp.StatusCode == HttpStatusCode.Unauthorized && credential.RefreshUnavailable)
+                    return (new TargetResult(Outcome.Transient, 401, "AIBA is unreachable; the session is kept"), null);
                 JsonNode? json = null;
                 try { json = text.Length > 0 ? JsonNode.Parse(text) : null; } catch (JsonException) { }
                 return (Classify(resp.StatusCode, json, text, resp.Headers.RetryAfter?.Delta), json);

@@ -34,6 +34,29 @@ public sealed class SlicePlanner
         return Cut(days, parts, from, to);
     }
 
+    /// <summary>
+    /// The newest <paramref name="dateField"/> before <paramref name="before"/>, or null for an empty table. A sync
+    /// window of "the last N months" counts back from this — the base's own data, not today: a copy of a base
+    /// that stopped in 2025 still gets its last 3 months. <paramref name="before"/> keeps future-dated rows
+    /// (Kanstik has 2084 ones) from moving the window into the future.
+    /// </summary>
+    public DateTime? Latest(string baseName, string table, string dateField, DateTime before, CancellationToken ct = default)
+    {
+        foreach (var part in table.Split('.')) ReadService.ValidateIdentifier(part, "table");
+        if (table.Split('.').Length != 2) throw new ArgumentException($"table '{table}' must be <Kind>.<Name>");
+        if (dateField is not ("Период" or "Дата")) throw new ArgumentException("dateField must be Период or Дата");
+        return QueryKit.Healing(baseName, () => _sessions.Use(baseName, ctx =>
+        {
+            using var scope = new ComScope();
+            var q = QueryKit.NewQuery(ctx, scope, $"ВЫБРАТЬ МАКСИМУМ({dateField}) КАК d ИЗ {table} ГДЕ {dateField} < &before");
+            QueryKit.SetParameter(ctx, q, "before", before);
+            var cursor = QueryKit.Execute(ctx, scope, q);
+            if (!cursor.CallBool("Следующий", ctx.Error)) return (DateTime?)null;
+            // МАКСИМУМ over no rows is NULL; an empty date (0001-01-01) means the same.
+            return cursor.Get("d", ctx.Error) is DateTime d && d.Year > 1 ? d : null;
+        }, ct));
+    }
+
     private static List<(DateTime Day, long Rows)> Days(SessionContext ctx, string table, string field, DateTime? from, DateTime? to, CancellationToken ct)
     {
         var where = new List<string>();

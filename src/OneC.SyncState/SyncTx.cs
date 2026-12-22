@@ -87,4 +87,23 @@ public sealed partial class SyncTx
         Run("INSERT INTO meta(key,value) VALUES($k,$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("$k", key), ("$v", value));
 
     public void DeleteMeta(string key) => Run("DELETE FROM meta WHERE key=$k", ("$k", key));
+
+    /// <summary>
+    /// Everything this db knows about one base, gone: its mode, tables, cursor, slices, work, versions, partitions,
+    /// register rows, dead letters, unmapped organisations, runs and every per-base meta mark (keys name the base
+    /// as a whole <c>:</c>-separated segment). For a base re-linked to another AIBA record of the same backend:
+    /// what was sent into the old record says nothing about the new one, so it is copied fresh.
+    /// </summary>
+    public void ForgetBase(string baseId)
+    {
+        foreach (var table in new[] { "sync_bases", "sync_tables", "feed_cursors", "snapshot_slices", "work_items", "object_versions",
+                                      "object_partitions", "register_rows", "dead_letters", "unmapped_orgs", "sync_runs" })
+            Run($"DELETE FROM {table} WHERE base_id=$b", ("$b", baseId));
+        Run("DELETE FROM meta WHERE instr(key, ':' || $b || ':') > 0 OR substr(key, -length(':' || $b)) = ':' || $b", ("$b", baseId));
+    }
+
+    /// <summary>Every meta entry whose key starts with <paramref name="prefix"/> (a family of per-key marks).</summary>
+    public List<(string Key, string Value)> MetaWithPrefix(string prefix) => Query(
+        "SELECT key, value FROM meta WHERE substr(key, 1, length($p)) = $p ORDER BY key",
+        x => (x.GetString(0), x.GetString(1)), ("$p", prefix));
 }

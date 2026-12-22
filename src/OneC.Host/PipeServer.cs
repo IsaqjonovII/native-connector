@@ -98,6 +98,12 @@ public sealed class PipeServer
             return;
         }
 
+        if (IpcRequest.CheckVersion(req.V) is { } unsupported)
+        {
+            await Send(pipe, writeLock, IpcResponse.Failure(req.Id, unsupported, 0), stop);
+            return;
+        }
+
         if (req.Op == Ops.Cancel)
         {
             long target = req.Args?["targetId"]?.GetValue<long>() ?? -1;
@@ -125,10 +131,27 @@ public sealed class PipeServer
             try
             {
                 var resp = _ops.Execute(req, source.Token);
-                await Send(pipe, writeLock, resp, CancellationToken.None);
+                try { await Send(pipe, writeLock, resp, CancellationToken.None); }
+                catch (InvalidDataException e)
+                {
+                    // The answer is bigger than a frame: say so, so the caller reads a smaller page. Unanswered, the
+                    // caller waited out its deadline and asked for the same page again, forever.
+                    await Send(pipe, writeLock, IpcResponse.Failure(req.Id, IpcError.Of(Layers.Host, "too_large: " + e.Message,
+                        kind: ErrorKinds.TooLarge), 0), CancellationToken.None);
+                }
             }
             catch (IOException) { /* pipe went away; nothing to answer */ }
             catch (ObjectDisposedException) { /* connection torn down while answering */ }
+            catch (Exception e)
+            {
+                // Anything else while answering (serialisation, …): an error answer, never silence.
+                try
+                {
+                    await Send(pipe, writeLock, IpcResponse.Failure(req.Id, IpcError.Of(Layers.Host, "answer failed: " + e.Message), 0),
+                               CancellationToken.None);
+                }
+                catch (Exception) { /* the pipe itself is gone */ }
+            }
             finally
             {
                 _running.TryRemove(req.Id, out _);

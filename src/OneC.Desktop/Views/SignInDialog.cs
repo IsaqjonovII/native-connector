@@ -5,21 +5,27 @@ using OneC.Cloud;
 namespace OneC.Desktop.Views;
 
 /// <summary>
-/// Sign in to AIBA from the header: phone + password, as the old Connector
-/// (specs/2026-09-30-auth-and-cloud-link.md §1). The password leaves this dialog only in the
-/// login request; the tokens are kept DPAPI-protected by <see cref="SessionStore"/>.
+/// Sign in to AIBA from the header. AIBA Next: login + password, the same as on its website. Legacy
+/// cloud: phone + password, as the old Connector (specs/2026-09-30-auth-and-cloud-link.md §1). The
+/// password leaves this dialog only in the login request; the tokens are kept DPAPI-protected by
+/// <see cref="SessionStore"/>.
 /// </summary>
 public static class SignInDialog
 {
     public static async Task<bool> ShowAsync(XamlRoot root)
     {
         var themeSource = root.Content as FrameworkElement;
-        var phone = new TextBox { Header = "Phone number", PlaceholderText = "+998 90 123 45 67", InputScope = TelephoneScope() };
+        bool next = App.Cloud.Env.IsNext;
+        var phone = next
+            ? new TextBox { Header = "Login", PlaceholderText = "Your AIBA login" }
+            : new TextBox { Header = "Phone number", PlaceholderText = "+998 90 123 45 67", InputScope = TelephoneScope() };
         var password = new PasswordBox { Header = "Password" };
         var help = new TextBlock
         {
             Style = (Style)Application.Current.Resources["MetricLabelStyle"], TextWrapping = TextWrapping.Wrap,
-            Text = "The same phone and password as in the AI yordamchi app. The password goes to AIBA only and is never saved here."
+            Text = next
+                ? $"The same login and password as on {App.Cloud.Env.Root.Host}. The password goes to AIBA only and is never saved here."
+                : "The same phone and password as in the AI yordamchi app. The password goes to AIBA only and is never saved here."
         };
         var error = new TextBlock
         {
@@ -44,7 +50,12 @@ public static class SignInDialog
             var deferral = args.GetDeferral();
             try
             {
-                if (CloudClient.NormalizePhone(phone.Text).Length < 8) { Fail("Enter your phone number."); args.Cancel = true; return; }
+                if (next ? phone.Text.Trim().Length == 0 : CloudClient.NormalizePhone(phone.Text).Length < 8)
+                {
+                    Fail(next ? "Enter your login." : "Enter your phone number.");
+                    args.Cancel = true;
+                    return;
+                }
                 if (password.Password.Length == 0) { Fail("Enter your password."); args.Cancel = true; return; }
                 sender.IsPrimaryButtonEnabled = false;
                 await App.Cloud.LoginAsync(phone.Text, password.Password);

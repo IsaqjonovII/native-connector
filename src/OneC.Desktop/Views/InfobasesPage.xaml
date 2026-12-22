@@ -35,6 +35,7 @@
             <ScrollViewer x:Name="CardsScroll" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
                 <!-- Add/delete animation is switched on in code once the page is shown, so coming
                      back to the page doesn't replay it over every card. -->
+                <!-- Only this company's infobases: this computer's other bases live under 1C connections. -->
                 <StackPanel x:Name="Cards" Spacing="8" />
             </ScrollViewer>
             <StackPanel x:Name="Empty" Spacing="6" MaxWidth="420" HorizontalAlignment="Center" VerticalAlignment="Center"

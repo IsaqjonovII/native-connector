@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -37,7 +38,9 @@ public sealed partial class BaseSyncPage : Page
         Table.FillColumn = 0;
         Table.RowKey = Key;
         Table.PillFor = (c, text) => c == 2 ? TablePill(text) : null;
-        Table.CommandsFor = cells => _tableIds.TryGetValue(Key(cells), out var id)
+        // «Copy this table again» only where the target allows it: the test target (no table purge) and
+        // AIBA from the desktop (disabled for now) both refuse it, so it is not offered there at all.
+        Table.CommandsFor = cells => App.SyncTarget is not ("stub" or "next") && _tableIds.TryGetValue(Key(cells), out var id)
             ? new[] { new RowCommand("Copy this table again…", "",() => _ = ConfirmRebuildAsync(id), Destructive: true, MenuOnly: true) }
             : Array.Empty<RowCommand>();
         _timer.Tick += async (_, _) => await RefreshAsync();
@@ -47,10 +50,32 @@ public sealed partial class BaseSyncPage : Page
 
     private static string Key(string?[] cells) => cells[0] + "|" + cells[1];
 
+    private bool _settingSwitch;
+
+    /// <summary>This base's «full history on first copy»: the engine restarts with it; tables already copied keep their window.</summary>
+    private async void FullHistory_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_settingSwitch || _base is not { } id) return;
+        App.SetFullHistoryFor(id, FullHistorySwitch.IsOn);
+        Notify(InfoBarSeverity.Informational, FullHistorySwitch.IsOn ? "Full history" : "Automatic history",
+               "Applies to tables not copied yet. Tables already copied keep what they have.");
+        await App.RestartSupervisorAsync();
+        _remeasure = true;
+        await RefreshAsync();
+    }
+
     protected override async void OnNavigatedTo(Microsoft.UI.Xaml.Navigation.NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
         var next = e.Parameter as string;
+        if (App.SyncTarget == "next")
+            TargetNote.Text = App.MyLinks().Any(l => l.BaseName.Equals(next, StringComparison.OrdinalIgnoreCase))
+                ? $"Sync copies this base into AIBA ({App.Cloud.Env.Root.Host}) as {App.Cloud.Session?.DisplayName ?? "you"}."
+                : "This base is not in AIBA yet, so it does not sync. Add it on the Infobases page (Add infobase).";
+        _settingSwitch = true;
+        FullHistorySwitch.IsOn = App.FullHistoryAll || (next is not null && App.FullHistoryFor(next));
+        FullHistorySwitch.IsEnabled = !App.FullHistoryAll;              // on for every base in Settings: nothing to choose here
+        _settingSwitch = false;
         if (next != _base)
         {
             _base = next;
@@ -80,8 +105,12 @@ public sealed partial class BaseSyncPage : Page
                 var b0 = bases.OfType<JsonObject>().FirstOrDefault(x => (string?)x["baseId"] == _base);
                 if (b0 is null)
                 {
-                    ShowEmpty($"{_base ?? "This base"} is not synced yet",
-                              "The sync engine works with the 1C bases connected on this computer. Connect it on the 1C connections screen.");
+                    // Connected here but not in the engine yet (it restarts after a connect): say so, not "connect it".
+                    if (_base is not null && App.Bases.Bases.Any(b => b.Name.Equals(_base, StringComparison.OrdinalIgnoreCase)))
+                        ShowEmpty($"{_base} is starting", "The 1C engine is picking up this base. Its first copy starts in a moment.");
+                    else
+                        ShowEmpty($"{_base ?? "This base"} is not synced yet",
+                                  "The sync engine works with the 1C bases connected on this computer. Connect it on the 1C connections screen.");
                     return;
                 }
                 // The per-table counts scan sync.db under its lock: every 5th poll (15 s), not every 3 s
@@ -150,13 +179,25 @@ public sealed partial class BaseSyncPage : Page
         foreach (var t in tables.OfType<JsonObject>())
         {
             string id = (string)t["table"]!;
+            // How far back the table goes, as the engine decided at its first copy (HistoryWindow): said on the row,
+            // or a windowed table reads as "few rows" with no reason. Lists and charts are always whole: no word.
+            string kind = SyncText.Kind(id);
+            if ((string?)t["family"] is "document" or "reg_accounting" or "reg_accumulation" or "reg_info_recorded")
+                kind += (string?)t["history"] switch
+                {
+                    "all" => ", all history",
+                    { } h when DateTime.TryParse(h, CultureInfo.InvariantCulture, DateTimeStyles.None, out var from) => $", since {from:dd.MM.yyyy}",
+                    _ => ""
+                };
             string st = (string)t["state"]!;
             long rowsIn = st == "copying" ? t["copiedSoFar"]?.GetValue<long>() ?? 0 : t["rows"]?.GetValue<long>() ?? 0;
             long pending = t["pending"]?.GetValue<long>() ?? 0;
             int failed = t["failed"]?.GetValue<int>() ?? 0;
             var cells = new string?[]
             {
-                SyncText.Name(id), SyncText.Kind(id), SyncText.TableState(t).Text,
+                SyncText.Name(id),
+                kind,
+                SyncText.TableState(t).Text,
                 st is "missing" or "waiting" ? "—" : SyncText.Number(rowsIn),
                 pending > 0 ? SyncText.Number(pending) : "—",
                 failed > 0 ? SyncText.Number(failed) : "—",

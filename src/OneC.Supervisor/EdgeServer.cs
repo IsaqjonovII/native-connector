@@ -50,6 +50,38 @@ public sealed class EdgeServer : IAsyncDisposable
     /// <summary>The sync engine (D42), served under <c>/v1/sync</c>; null = not running.</summary>
     public OneC.Sync.Engine.SyncEngineHost? Sync { get; set; }
 
+    /// <summary>C8: re-reads the sync config and returns the new engine (SyncMode.ReloadAsync); null = no hot-apply.</summary>
+    public Func<Task<OneC.Sync.Engine.SyncEngineHost>>? Reload { get; set; }
+
+    private readonly SemaphoreSlim _reloading = new(1, 1);
+
+    /// <summary>
+    /// C8: <c>POST /v1/sync/reload</c>. The old engine stops WITHOUT "stopped" posts (no presence flap), the new one
+    /// takes its place; hosts are untouched. While it swaps, <c>/v1/sync</c> answers "not running". A failed reload
+    /// leaves sync off and answers 500, so the app falls back to a full restart. Public for tests.
+    /// </summary>
+    public async Task<IResult> ReloadSyncAsync()
+    {
+        if (Reload is not { } reload)
+            return Results.Json(new { error = IpcError.Of(Layers.Host, "sync is not running (start with --sync-config)", kind: ErrorKinds.NotFound) },
+                                IpcJson.Options, statusCode: 404);
+        await _reloading.WaitAsync();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            Sync = null;
+            Sync = await reload();
+            Console.Error.WriteLine($"sync: reloaded in {sw.ElapsedMilliseconds} ms (hosts untouched)");
+            return Results.Json(new { ok = true, ms = sw.ElapsedMilliseconds });
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"sync: reload failed: {e.Message}");
+            return Results.Json(new { error = IpcError.Of(Layers.Host, "sync reload failed: " + e.Message) }, IpcJson.Options, statusCode: 500);
+        }
+        finally { _reloading.Release(); }
+    }
+
     public EdgeServer(Supervisor sup, int port, string? token = null)
     {
         _sup = sup;
@@ -122,7 +154,17 @@ public sealed class EdgeServer : IAsyncDisposable
             return Results.Json(list);
         });
 
-        r.MapGet("/v1/bases", () => Results.Json(_sup.Bases().Select(b => new { name = b.Base, kind = b.Kind, host = b.HostKey })));
+        r.MapGet("/v1/bases", () => Results.Json(_sup.Bases().Select(b =>
+        {
+            // D55: healthy / degraded / unavailable, and why.
+            var h = b.HostKey is null ? null : _sup.BaseHealth(b.Base);
+            return new
+            {
+                name = b.Base, kind = b.Kind, host = b.HostKey,
+                state = h is null ? OneC.Sessions.PoolStates.Unavailable : h.Unavailable ? OneC.Sessions.PoolStates.Unavailable : h.State,
+                reason = h?.LastError, hung = h?.Hung ?? 0
+            };
+        })));
 
         r.MapGet("/v1/events", (int? limit) => Results.Json(
             _sup.Events.Reverse().Take(Math.Clamp(limit ?? 200, 1, 1000))
@@ -269,6 +311,7 @@ public sealed class EdgeServer : IAsyncDisposable
         IResult Done(bool ok, string what) => ok ? Results.Json(new { ok = true }) :
             Results.Json(new { error = IpcError.Of(Layers.Validation, what, kind: ErrorKinds.NotFound) }, IpcJson.Options, statusCode: 404);
 
+        r.MapPost("/v1/sync/reload", ReloadSyncAsync);
         r.MapGet("/v1/sync", () => Sync is { } s ? Results.Json(s.Status().Select(b => new
         {
             baseId = b.BaseId, mode = b.Mode, reason = b.Reason, pendingWork = b.PendingWork, deadLetters = b.DeadLetters, warning = b.Warning,
@@ -285,6 +328,10 @@ public sealed class EdgeServer : IAsyncDisposable
             if (clear == true) SyncMode.Http.ClearCalls();
             return Results.Json(new { armed = SyncMode.Http.Armed, calls }, IpcJson.Options);
         });
+        // D55, dev only: the next calls for a base hang on their session thread like a 1C call that never returns.
+        if (OneC.Sessions.HostFaults.Enabled)
+            r.MapPost("/v1/dev/bases/{b}/hang", (string b, int? ms, int? count, string? at, bool? fail, HttpContext c) =>
+                Pipe(c, b, Ops.Fault, new JsonObject { ["hangMs"] = ms ?? 0, ["count"] = count ?? 1, ["at"] = at ?? "call", ["fail"] = fail == true }));
         r.MapPost("/v1/sync/faults", (int? fail503, int? failNetwork, int? badToken, int? reject400, bool? crashOnComplete) =>
         {
             if (Sync is null) return Off();
@@ -299,7 +346,7 @@ public sealed class EdgeServer : IAsyncDisposable
         r.MapGet("/v1/sync/bases/{b}/tables", (string b) => Sync is { } s ? Results.Json(s.TableStatus(b).Select(t => new
         {
             table = t.Table, family = t.Family, state = t.State, missing = t.Missing, rows = t.Rows, copiedSoFar = t.CopiedSoFar,
-            pending = t.Pending, failed = t.Failed, lastSentAt = t.LastSentAt
+            pending = t.Pending, failed = t.Failed, lastSentAt = t.LastSentAt, history = t.History
         }), IpcJson.Options) : Off());
         r.MapGet("/v1/sync/bases/{b}/dead-letters", (string b) => Sync is { } s ? Results.Json(s.DeadLetters(b), IpcJson.Options) : Off());
         r.MapPost("/v1/sync/bases/{b}/pause", (string b) => Sync is { } s ? Done(s.Pause(b), $"no base {b}") : Off());

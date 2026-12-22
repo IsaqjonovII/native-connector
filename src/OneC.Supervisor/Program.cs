@@ -78,6 +78,14 @@ public static class Program
         // Sync (D42): stub, a loopback backend or the dev target only, until the developer's go (D-2).
         (OneC.Sync.Engine.SyncEngineHost Host, IDisposable Db)? sync = syncConfig is null ? null : await SyncMode.StartAsync(sup, bases, syncConfig);
         edge.Sync = sync?.Host;
+        // C8 hot-apply: the app rewrote the sync config (tables, links, full history, sign-in/out) and the bases are
+        // the same — the engine reloads in place; hosts, their 1C sessions and in-flight writes are untouched.
+        if (syncConfig is not null)
+            edge.Reload = () =>
+            {
+                AppSignals.Reset();                              // a new session may end (or need an update) again
+                return SyncMode.ReloadAsync(sup, bases, syncConfig);
+            };
         await edge.StartAsync();
         // The launching process (the WinUI app) reads the port and token from this line.
         Console.WriteLine(JsonSerializer.Serialize(new { @event = "ready", port = edge.Port, token = edge.Token,
@@ -86,13 +94,9 @@ public static class Program
                                                          unplaceable = sup.Unplaceable.Select(u => new { name = u.Base.Name, reason = u.Reason }) }));
         Console.Out.Flush();
         await Task.Run(() => { while (Console.In.ReadLine() is not null) { } });
-        if (SyncMode.Commands is { } commands) await commands.DisposeAsync();
-        if (sync is { } s)
-        {
-            await s.Host.StopAsync();
-            s.Host.Dispose();
-            s.Db.Dispose();
-        }
+        edge.Reload = null;
+        // The CURRENT engine (after any reloads): "stopped" posted, its runners and state db disposed.
+        if (sync is not null) await SyncMode.StopAsync();
         return 0;
     }
 

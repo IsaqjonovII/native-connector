@@ -165,6 +165,28 @@ public static class LegacyValue
     }
 
     /// <summary>
+    /// A reference as its GUID (XMLСтрока of УникальныйИдентификатор()), an empty one as null; anything without
+    /// a GUID (a primitive, an enum value) as <see cref="Slow"/>. For a QUERY whose caller needs the reference
+    /// itself — a 1C query cannot select a GUID, and <see cref="Slow"/> gives the name (session thread only).
+    /// </summary>
+    public static object? Guid(object? v, SessionContext ctx)
+    {
+        if (!OneCValue.IsCom(v)) return Scalar(v);
+        var o = v!;
+        if (TryScalar(o, "Пустая", ctx, method: true) is bool empty && empty) return null;
+        using (var s = new ComScope())
+        {
+            var uuid = TryGet(o, "УникальныйИдентификатор", ctx, method: true);
+            if (OneCValue.IsCom(uuid))
+            {
+                s.Add(uuid, "УникальныйИдентификатор");
+                if (Xml(uuid!, ctx) is { Length: > 0 } g) return g;
+            }
+        }
+        return Slow(o, ctx);
+    }
+
+    /// <summary>
     /// ПреобразоватьСсылкуВОбъект (main.os:2960), used where the old code wanted more than a
     /// name but the element could not be read: <c>{ id, type, name }</c>. Over COM,
     /// Строка(ТипЗнч(…)) of a reference is "COMОбъект" in oscript, so that is the type it sent.

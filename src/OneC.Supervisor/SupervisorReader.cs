@@ -41,15 +41,40 @@ public sealed class SupervisorReader(Supervisor sup) : IOneCReader
     {
         var a = new JsonObject
         {
-            ["document"] = document, ["limit"] = limit, ["offset"] = skip, ["order"] = "asc", ["skipTotal"] = true, ["withVersion"] = true
+            ["document"] = document, ["limit"] = limit, ["offset"] = skip, ["order"] = "asc", ["skipTotal"] = true, ["withVersion"] = true,
+            ["maxCells"] = MaxCellsPerPage
         };
         if (cursorDate is not null) a["cursorDate"] = cursorDate;
         With(a, "from", from);
         With(a, "to", to);
         var r = await Call(baseId, Ops.Document, a, ct);
         var rows = Rows(r);
-        return new SourcePage(rows, rows.Count >= limit, r["nextCursorDate"]?.GetValue<string>(), r["nextCursorSkip"]?.GetValue<int>() ?? 0);
+        // The host says whether more follow: a page cut by maxCells is shorter than the limit and is NOT the end.
+        bool more = r["hasMore"]?.GetValue<bool>() ?? rows.Count >= limit;
+        return new SourcePage(rows, more, r["nextCursorDate"]?.GetValue<string>(), r["nextCursorSkip"]?.GetValue<int>() ?? 0);
     }
+
+    public async Task<(string Id, string Date, string? Version)?> PeekDocumentAsync(string baseId, string document, string? cursorDate, int skip,
+                                                                                  DateTime? from, DateTime? to, CancellationToken ct)
+    {
+        var a = new JsonObject
+        {
+            ["document"] = document, ["limit"] = 1, ["offset"] = skip, ["order"] = "asc", ["skipTotal"] = true, ["withVersion"] = true,
+            ["tabular"] = false, ["fields"] = new JsonArray()
+        };
+        if (cursorDate is not null) a["cursorDate"] = cursorDate;
+        With(a, "from", from);
+        With(a, "to", to);
+        var rows = Rows(await Call(baseId, Ops.Document, a, ct));
+        return rows.Count == 0 ? null
+            : ((string)rows[0]["id"]!, (string)rows[0]["date"]!, rows[0]["dataVersion"]?.GetValue<string>());
+    }
+
+    /// <summary>
+    /// Tabular cells (lines × columns) one document page may carry: ~10 000 lines of 15 columns, a few MB serialized —
+    /// far below the 64 MB frame that a 500-document Инвентаризация page passed.
+    /// </summary>
+    public const long MaxCellsPerPage = 150_000;
 
     public async Task<SourcePage> RegisterPageAsync(string baseId, TablePlan t, string? cursorDate, int skip, string? afterKey, int limit,
                                                     DateTime? to, CancellationToken ct)
@@ -81,6 +106,13 @@ public sealed class SupervisorReader(Supervisor sup) : IOneCReader
         return r["slices"]!.AsArray().Select(s => new PeriodSlice(Date(s!["from"]), Date(s["to"]), s["rows"]?.GetValue<long>() ?? 0)).ToList();
     }
 
+    public async Task<DateTime?> LatestDateAsync(string baseId, TablePlan t, DateTime before, CancellationToken ct)
+    {
+        string kind = t.Family == Families.Document ? "document" : Families.RegisterKind(t.Family);
+        var r = await Call(baseId, Ops.Latest, With(new JsonObject { ["kind"] = kind, ["name"] = t.Name }, "before", before), ct);
+        return Date(r["latest"]);
+    }
+
     public async Task<List<JsonObject>> ByIdsAsync(string baseId, TablePlan t, IReadOnlyList<string> ids, CancellationToken ct)
     {
         var arr = new JsonArray(ids.Select(i => (JsonNode)i).ToArray());
@@ -103,9 +135,20 @@ public sealed class SupervisorReader(Supervisor sup) : IOneCReader
         string prefix = t.Family switch { Families.Document => "Документ.", Families.Catalog => "Справочник.", _ => "ПланСчетов." };
         var a = new JsonObject { ["table"] = prefix + t.Name, ["limit"] = limit };
         if (after is not null) a["after"] = after;
+        if (t.Family == Families.Document) With(a, "from", t.From);            // the history window (A4)
         var r = await Call(baseId, Ops.Versions, a, ct);
         var rows = r["rows"]!.AsArray().Select(n => (n!["id"]!.GetValue<string>(), n["version"]?.GetValue<string>())).ToList();
         return (rows, r["next"]?.GetValue<string>());
+    }
+
+    public async Task<IReadOnlySet<string>> ExistingAsync(string baseId, TablePlan t, IReadOnlyList<string> ids, CancellationToken ct)
+    {
+        string prefix = t.Family switch { Families.Document => "Документ.", Families.Catalog => "Справочник.", _ => "ПланСчетов." };
+        var r = await Call(baseId, Ops.Versions, new JsonObject
+        {
+            ["table"] = prefix + t.Name, ["ids"] = new JsonArray(ids.Select(i => (JsonNode)i).ToArray())
+        }, ct);
+        return r["rows"]!.AsArray().Select(n => n!["id"]!.GetValue<string>().ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
     }
 
     public async Task<IReadOnlyList<string>> RecorderTypesAsync(string baseId, TablePlan register, CancellationToken ct) =>
@@ -173,6 +216,8 @@ public sealed class SupervisorReader(Supervisor sup) : IOneCReader
     {
         if (r.Ok) return r.Result as JsonObject ?? new JsonObject();
         if (r.Error is { Kind: ErrorKinds.NotFound, NotFoundScope: "metadata" }) throw new OneCMetadataMissingException(r.Error.Message);
+        if (OneCTerminalException.IsTerminal(r.Error?.Category)) throw new OneCTerminalException(r.Error!.Category!, r.Error.Message);
+        if (r.Error is { Kind: ErrorKinds.TooLarge } or { Layer: Layers.Timeout }) throw new OneCPageTooBigException(r.Error.Message);
         throw new OneCReadException(r.Error!);
     }
 

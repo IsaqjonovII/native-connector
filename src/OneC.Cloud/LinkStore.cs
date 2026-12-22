@@ -28,12 +28,21 @@ public sealed class LinkStore
     {
         _path = Path.Combine(dir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIBA", "Connector"),
                              "links.json");
-        try
-        {
-            if (File.Exists(_path)) _links = JsonSerializer.Deserialize<List<CloudLink>>(File.ReadAllText(_path)) ?? new();
-        }
-        catch (JsonException) { _links = new(); }
+        // C6: a damaged links.json is kept as .corrupt and the last good copy used — never an empty list that the
+        // next link writes over the real file; an unreadable one is not saved over at all.
+        var r = SafeJsonFile.Load(_path, Parse);
+        _links = r.Value ?? new();
+        LoadError = r.Error;
+        CanSave = r.CanSave;
     }
+
+    private static List<CloudLink>? Parse(string text) => JsonSerializer.Deserialize<List<CloudLink>>(text);
+
+    /// <summary>Why links.json did not load cleanly; null = fine.</summary>
+    public string? LoadError { get; }
+
+    /// <summary>False while saving could write over a links.json nobody has a copy of.</summary>
+    public bool CanSave { get; }
 
     public IReadOnlyList<CloudLink> For(string env, string userId) =>
         _links.Where(l => l.Env == env && l.UserId == userId).ToList();
@@ -63,10 +72,8 @@ public sealed class LinkStore
 
     private void Save()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        string tmp = _path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(_links, Json));
-        File.Move(tmp, _path, overwrite: true);
+        if (!CanSave) throw new InvalidOperationException(LoadError ?? "links.json could not be read, so it is not saved over.");
+        SafeJsonFile.Save(_path, JsonSerializer.Serialize(_links, Json), t => SafeJsonFile.Parses(t, Parse));
         Changed?.Invoke(this, EventArgs.Empty);
     }
 }

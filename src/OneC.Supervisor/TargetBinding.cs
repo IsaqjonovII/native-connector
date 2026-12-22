@@ -25,12 +25,22 @@ public static class TargetBinding
 
     public static string Identity(string targetSpec, string connectionId) => $"{targetSpec}|{connectionId}";
 
+    /// <summary>The backend part of an identity (<c>next:custom</c> of <c>next:custom|10</c>).</summary>
+    private static string Backend(string identity) => identity.Split('|')[0];
+
+    /// <summary>Outcome prefix of a re-link to another record of the same backend: the base's state must be forgotten.</summary>
+    public const string Relinked = "re-linked";
+
     /// <summary>
     /// Checks and records the binding of <paramref name="baseName"/> for this run. Returns what happened
     /// ("bound", "same", "switched from …", "rolled back to …"); throws <see cref="RefusedException"/> when the
     /// run would feed a second backend without an explicit switch, or would reuse another backend's state.
     /// </summary>
-    public static string Apply(string file, string baseName, string identity, string dbPath, bool explicitSwitch, DateTimeOffset now)
+    /// <param name="linkedAt">When the user linked this base to the connection the run names (the app's link). A link
+    /// made after the active binding IS an explicit switch — the user picked another AIBA record (the old one was
+    /// deleted, or the base was added to another company) — and a crash-loop of the whole engine is not the answer.</param>
+    public static string Apply(string file, string baseName, string identity, string dbPath, bool explicitSwitch, DateTimeOffset now,
+                               DateTimeOffset? linkedAt = null)
     {
         var all = File.Exists(file) ? JsonNode.Parse(File.ReadAllText(file))!.AsObject() : new JsonObject();
         var entry = all[baseName] as JsonObject;
@@ -52,12 +62,17 @@ public static class TargetBinding
         }
         else
         {
-            if (!explicitSwitch)
+            bool relinked = linkedAt is { } at && at > active.Since;
+            if (!explicitSwitch && !relinked)
                 throw new RefusedException($"{baseName} syncs into {active.Identity} (since {active.Since:yyyy-MM-dd HH:mm}); " +
                                            $"this run names {identity}. One backend per base: moving it needs \"switch\": true (R10).");
-            if (string.Equals(active.Db, db, StringComparison.OrdinalIgnoreCase))
+            // Another record of the SAME backend (one state db per backend): its state is about the old record, so the
+            // caller forgets the base in that db and copies it fresh. Another backend still needs its own db.
+            bool sameBackend = Backend(active.Identity) == Backend(identity);
+            if (string.Equals(active.Db, db, StringComparison.OrdinalIgnoreCase) && !(relinked && sameBackend))
                 throw new RefusedException($"{baseName}: {db} holds the sync state of {active.Identity}; the new backend needs its own \"db\"");
-            outcome = previous?.Identity == identity ? $"rolled back from {active.Identity}" : $"switched from {active.Identity}";
+            outcome = relinked && sameBackend ? $"{Relinked} from {active.Identity}"
+                    : previous?.Identity == identity ? $"rolled back from {active.Identity}" : $"switched from {active.Identity}";
             if (previous?.Identity == identity && !string.Equals(previous.Db, db, StringComparison.OrdinalIgnoreCase))
                 throw new RefusedException($"{baseName}: rolling back to {identity} must reuse its own state {previous.Db}");
         }

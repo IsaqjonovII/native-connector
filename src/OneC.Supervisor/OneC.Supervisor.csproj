@@ -16,6 +16,10 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
   <ItemGroup>
+    <!-- The pure rules of internal classes (NextBackend's allowed hosts) are unit-tested. -->
+    <InternalsVisibleTo Include="OneC.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <!-- Interop only for PlatformCatalog (reads files, no COM). The supervisor must never
          call ComActivator: a process that loads comcntr is a host, not a supervisor. -->
     <ProjectReference Include="..\OneC.Interop\OneC.Interop.csproj" />

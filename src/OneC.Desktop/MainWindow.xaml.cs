@@ -54,6 +54,18 @@ public sealed partial class MainWindow : Window
         };
 
         App.Supervisor.StateChanged += (_, _) => DispatcherQueue.TryEnqueue(() => _ = RefreshStatus());
+        // C9: AIBA asks for a newer Connector — a badge that stays, plus one notice per new floor.
+        App.Supervisor.UpdateRequiredChanged += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            string? min = App.Supervisor.UpdateRequired;
+            UpdateBadge.Visibility = min is null ? Visibility.Collapsed : Visibility.Visible;
+            UpdateBadgeText.Text = min is null ? "" : $"Update needed: {min} or newer";
+            ToolTipService.SetToolTip(UpdateBadge, min is null ? null
+                : $"AIBA asks for AIBA Connector {min} or newer. Until it is updated, AIBA may hold back writes to 1C for this computer.");
+            if (min is not null)
+                Notifier.Notify(NoticeKind.Warning, "Update AIBA Connector",
+                    $"AIBA asks for version {min} or newer. Install the new AIBA Connector so writes to 1C keep running.");
+        });
         _statusTimer.Tick += async (_, _) => await RefreshStatus();
         _statusTimer.Start();
 
@@ -200,6 +212,10 @@ public sealed partial class MainWindow : Window
         var signOut = new MenuFlyoutItem { Text = "Sign out", Icon = new FontIcon { Glyph = "" } };
         signOut.Click += async (_, _) =>
         {
+            // The title bar stays clickable while another dialog (Connect, say) is open, and WinUI allows one
+            // ContentDialog at a time: a second ShowAsync throws and took the app down.
+            if (Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(RootGrid.XamlRoot).Any(p => p.Child is ContentDialog))
+                return;
             var confirm = new ContentDialog
             {
                 XamlRoot = RootGrid.XamlRoot,
@@ -272,7 +288,8 @@ public sealed partial class MainWindow : Window
     private async Task Heartbeat(bool stopping)
     {
         var links = App.MyLinks();
-        if (!App.Cloud.SignedIn || links.Count == 0) return;
+        // AIBA Next: the sync engine itself reports each base online (sync API /status, every 60 s).
+        if (!App.Cloud.SignedIn || links.Count == 0 || App.Cloud.Env.IsNext) return;
         var ready = _readyBases;
         try { await OneC.Cloud.StatusHeartbeat.BeatAsync(App.Cloud, links, b => !stopping && ready.Contains(b)); }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { App.Log("cloud heartbeat: " + ex.Message); }
@@ -396,8 +413,21 @@ public sealed partial class MainWindow : Window
             return;
         }
         _navParameter = parameter;
-        if (ReferenceEquals(Nav.SelectedItem, item)) ContentFrame.Navigate(ContentFrame.CurrentSourcePageType, parameter, new SuppressNavigationTransitionInfo());
+        // Already highlighted (e.g. Infobases while a base's Sync screen is open under it): open the item's
+        // OWN page — reloading whatever page is showing kept the user on Sync with no base.
+        if (ReferenceEquals(Nav.SelectedItem, item)) ContentFrame.Navigate(Page(tag) ?? typeof(InfobasesPage), parameter, new SuppressNavigationTransitionInfo());
         else Nav.SelectedItem = item;
+    }
+
+    /// <summary>
+    /// A click on the item that is already selected raises no SelectionChanged. When a sub-screen is showing
+    /// under it (Sync under Infobases), that click goes back to the item's page.
+    /// </summary>
+    private void Nav_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
+    {
+        if (args.IsSettingsInvoked || args.InvokedItemContainer is not NavigationViewItem item) return;
+        if (!ReferenceEquals(Nav.SelectedItem, item) || Page((string)item.Tag) is not { } page) return;
+        if (ContentFrame.CurrentSourcePageType != page) ContentFrame.Navigate(page, null, new SuppressNavigationTransitionInfo());
     }
 
     private static Type? Page(string tag) => tag switch
@@ -430,7 +460,7 @@ public sealed partial class MainWindow : Window
     private async void RestartLink_Click(object sender, RoutedEventArgs e)
     {
         RestartLink.Visibility = Visibility.Collapsed;
-        await App.RestartSupervisorAsync();
+        await App.ForceRestartSupervisorAsync();
     }
 
     private async Task RefreshStatus()
@@ -440,6 +470,8 @@ public sealed partial class MainWindow : Window
         {
             SupervisorState.Running => (ThemeBrushes.Get(RootGrid, "OkBrush"), "1C engine is running"),
             SupervisorState.Starting => (ThemeBrushes.Get(RootGrid, "WarnBrush"), "Starting the 1C engine…"),
+            SupervisorState.Failed when s.RestartIn is { } d => (ThemeBrushes.Get(RootGrid, "WarnBrush"),
+                $"1C engine stopped: {s.LastError} — starting it again in {Math.Max(1, (int)d.TotalSeconds)} s"),
             SupervisorState.Failed => (ThemeBrushes.Get(RootGrid, "BadBrush"), "1C engine stopped: " + s.LastError),
             _ => (ThemeBrushes.Get(RootGrid, "WarnBrush"), "1C engine is off")
         };

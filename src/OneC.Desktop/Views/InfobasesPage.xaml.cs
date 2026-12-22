@@ -64,9 +64,11 @@ public sealed partial class InfobasesPage : Page
         var (title, pill) = SyncText.State(b);
         int done = b["tablesDone"]?.GetValue<int>() ?? 0, total = b["tablesTotal"]?.GetValue<int>() ?? 0;
         int dead = b["deadLetters"]?.GetValue<int>() ?? 0;
-        string detail = dead > 0 ? $"{SyncText.Count(dead, "thing")} to decide · test target"
-                      : (string)b["mode"]! == "snapshot" ? "copying to the test target"
-                      : $"{total} tables · test target";
+        bool aiba = App.SyncTarget == "next";
+        string where = aiba ? "AIBA" : "test target";
+        string detail = dead > 0 ? $"{SyncText.Count(dead, "thing")} to decide · {where}"
+                      : (string)b["mode"]! == "snapshot" ? (aiba ? "copying to AIBA" : "copying to the test target")
+                      : $"{total} tables";                      // where they go is the card's own line (Callout) or AIBA
         return (pill, title, detail, (string)b["mode"]! == "snapshot" && total > 0 ? 100.0 * done / total : null);
     }
 
@@ -76,15 +78,25 @@ public sealed partial class InfobasesPage : Page
     /// A base the engine syncs that has no AIBA record here (or nobody is signed in): it still gets a
     /// card, so its sync is visible on this screen.
     /// </summary>
-    private static InfobaseCardModel LocalModel(string baseName, JsonObject b, JsonArray? hosts)
+    private InfobaseCardModel LocalModel(string baseName, JsonObject b, JsonArray? hosts)
     {
         var sync = SyncOf(b);
         string state = ConnectionsPage.EngineStatus(baseName, hosts);
-        return new InfobaseCardModel("local:" + baseName, baseName, $"1C base {baseName}  ·  only on this computer, not in AIBA",
+        var local = App.Bases.Bases.FirstOrDefault(x => x.Name.Equals(baseName, StringComparison.OrdinalIgnoreCase));
+        string where = local is null ? $"1C base {baseName}"
+                     : local.Kind == BaseKind.Server ? $"Server {local.Location}" : $"File {local.Location}";
+        // Not in AIBA: what that means, and the one step that changes it.
+        const string onlyHere = "Only on this computer: copies go to a test target, not AIBA.";
+        (string text, RowCommand? act) callout = !App.Cloud.SignedIn
+            ? (onlyHere, new RowCommand("Sign in", "", () => _ = App.Window?.SignInAsync()))
+            : App.SelectedCompany is null
+                ? (onlyHere + " Choose a company at the top to add it.", null)
+                : (onlyHere, new RowCommand("Add to AIBA", "", () => Add_Click(this, new RoutedEventArgs())));
+        return new InfobaseCardModel("local:" + baseName, baseName, where,
                                      sync.Kind, sync.Title, sync.Detail, sync.Progress,
                                      ConnectionsPage.StatusPill(state), state, "on this computer",
                                      new RowCommand("Browse", "", () => App.Window?.Go("browse", baseName)), Array.Empty<RowCommand>())
-        { SyncOpen = SyncOpen(baseName) };
+        { SyncOpen = SyncOpen(baseName), Callout = callout.text, CalloutAction = callout.act };
     }
 
     public InfobasesPage()
@@ -160,6 +172,7 @@ public sealed partial class InfobasesPage : Page
                 try { _launcher = LauncherBases.Read(); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                 var list = await App.Cloud.OneCListAsync(company.Id);
+                await LoadWritePathsAsync(list, company.Id);
                 if (App.SelectedCompany?.Id == company.Id)          // else the company changed meanwhile; next tick reloads
                 {
                     _records = list;
@@ -176,10 +189,13 @@ public sealed partial class InfobasesPage : Page
 
         var hosts = await ConnectionsPage.HostsAsync();
         var models = _records.OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).Select(r => Model(r, hosts)).ToList();
-        models.AddRange(_engine.Keys.Where(n => !_records.Any(r => r.OdataName.Equals(n, StringComparison.OrdinalIgnoreCase)))
-                               .Order(StringComparer.CurrentCultureIgnoreCase).Select(n => LocalModel(n, _engine[n], hosts)));
+        // Only this company's infobases: this computer's other bases may belong to another company (or to none).
         Render(models);
-        if (models.Count == 0)
+        if (models.Count == 0 && App.Bases.Bases.Count == 0)
+            // Nothing to add yet: the one step before «Add infobase» is connecting a base here.
+            ShowEmpty("No infobases here yet", $"Connect a 1C base on this computer first, then add it to {company.Name}.",
+                      "Connect a 1C base", () => App.Window?.Go("connections"));
+        else if (models.Count == 0)
             ShowEmpty("No infobases here yet", $"Add one of this computer's 1C bases to {company.Name}.",
                       "Add infobase", () => Add_Click(this, new RoutedEventArgs()));
         else
@@ -191,15 +207,67 @@ public sealed partial class InfobasesPage : Page
 
     private InfobaseCardModel Model(OneCRecord r, JsonArray? hosts)
     {
-        // The engine's state of the local base replaces the cloud's numbers.
+        // The engine's state of the local base replaces the cloud's numbers — only when this computer syncs
+        // the base into THIS record. A same-named base that is not linked copies to the test target, and its
+        // «Up to date» said nothing about AIBA.
         var engine = _engine.GetValueOrDefault(r.OdataName);
-        var sync = engine is not null ? SyncOf(engine) : SyncOf(r);
+        bool linked = App.MyLinks().Any(l => l.OneCId == r.Id);
+        var sync = engine is not null && linked ? SyncOf(engine) : SyncOf(r);
         var here = HereOf(r, hosts);
-        string meta = $"1C base {r.OdataName}  ·  {Software(r.Provider)}" + (r.IsMultiOrg ? "  ·  shared by several organisations" : "");
+        string meta = $"1C base {r.OdataName}  ·  {Software(r.Provider)}" + (r.IsMultiOrg ? "  ·  shared by several organisations" : "")
+                    // Where AIBA's writes to this base go: live through the Tauri Connector, or this app (live or queued).
+                    + (_writePaths.TryGetValue(r.Id, out var wp) ? $"  ·  writing to 1C: {WritePathDialog.Label(wp).ToLowerInvariant()}" : "");
         return new InfobaseCardModel(r.Id, r.Name, meta, sync.Kind, sync.Title, sync.Detail, sync.Progress,
                                      here.Kind, here.Title, here.Detail, here.Next,
-                                     new[] { new RowCommand("Delete from AIBA", "", () => Delete(r.Id), Destructive: true) })
-        { SyncOpen = engine is not null ? SyncOpen((string)engine["baseId"]!) : null };
+                                     new[] { new RowCommand("Writing to 1C…", "", () => _ = WritePathAsync(r)),
+                                             new RowCommand("Delete from AIBA", "", () => Delete(r.Id), Destructive: true) })
+        {
+            SyncOpen = engine is not null ? SyncOpen((string)engine["baseId"]!) : null,
+            Callout = engine is not null && !linked && App.Cloud.Env.IsNext
+                ? $"This computer's “{r.OdataName}” copies to a test target, not into this infobase." : null,
+            CalloutAction = engine is not null && !linked && App.Cloud.Env.IsNext
+                ? new RowCommand("Sync into AIBA", "", () => _ = LinkAsync(r)) : null
+        };
+    }
+
+    /// <summary>Each record's write path (relay | native), read with the records; absent until read or when AIBA has no answer.</summary>
+    private Dictionary<string, string> _writePaths = new(StringComparer.Ordinal);
+
+    private async Task LoadWritePathsAsync(IReadOnlyList<OneCRecord> records, string companyId)
+    {
+        if (!App.Cloud.Env.IsNext) return;                     // the route is AIBA Next's
+        var found = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        await Parallel.ForEachAsync(records, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (r, ct) =>
+        {
+            try { found[r.Id] = CloudClient.WritePathOf(await App.Cloud.WriteHealthAsync(r.Id, companyId, ct)); }
+            catch (Exception ex) when (ex is CloudException or HttpRequestException or TaskCanceledException) { }
+        });
+        _writePaths = new Dictionary<string, string>(found, StringComparer.Ordinal);
+    }
+
+    private async Task WritePathAsync(OneCRecord r)
+    {
+        if (App.SelectedCompany is not { } company) return;
+        if (await WritePathDialog.ShowAsync(XamlRoot, r, company.Id))
+        {
+            await LoadWritePathsAsync(_records, company.Id);
+            await Refresh(reload: false);
+        }
+    }
+
+    /// <summary>
+    /// Links this computer's base to an infobase already in AIBA (made by the old Connector or another PC):
+    /// from then on the engine copies it into that record, as the signed-in user.
+    /// </summary>
+    private async Task LinkAsync(OneCRecord r)
+    {
+        if (App.Cloud.Session is not { } s || App.SelectedCompany is not { } company) return;
+        App.Links.Set(new CloudLink(s.Env, s.UserId, r.OdataName, r.Id, company.Id, company.Name, r.Name,
+                                    r.OdataName, r.Provider, CreatedHere: false, DateTime.UtcNow));
+        // C8: Links.Set already applies the change (App's Links.Changed: an in-place reload of sync, which also takes
+        // in the tables AIBA keeps for it) — a second restart here ran two back to back.
+        Show(InfoBarSeverity.Informational, $"“{r.OdataName}” now syncs into {r.Name} in AIBA.");
+        await Refresh(reload: false);
     }
 
     /// <summary>
@@ -264,7 +332,6 @@ public sealed partial class InfobasesPage : Page
     }
 
     private void EmptyButton_Click(object sender, RoutedEventArgs e) => _emptyRun?.Invoke();
-
     /// <summary>Connect this computer's base of the same name, right from its card.</summary>
     private async void ConnectHere(LauncherBase l)
     {

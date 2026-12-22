@@ -89,7 +89,7 @@ public static class MetadataShapes
         var coll = scope.Track(Dispatch.Get(md, collection, ctx.Error), collection);
         var found = Dispatch.Call(coll, "Найти", ctx.Error, name);
         if (found is null || !Marshal.IsComObject(found))
-            throw OneCException.Host($"{what} '{name}' not found", ctx.Error, what, name);
+            throw OneCException.Host($"{what} '{name}' not found", ctx.Error, what, name, notFound: OneCException.MissingMetadata);
         return scope.Track(found, name);
     }
 

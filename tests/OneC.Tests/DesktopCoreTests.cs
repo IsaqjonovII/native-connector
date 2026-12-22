@@ -78,8 +78,56 @@ public class DesktopCoreUnitTests
             Assert.Equal((LauncherKind.Server, "WIN-11-2070", "KAN"), (list[1].Kind, list[1].Server, list[1].Ref));
             Assert.Equal((LauncherKind.Web, "http://127.0.0.1:9970/IMKON"), (list[2].Kind, list[2].Url));
             Assert.Empty(LauncherBases.Read(file + ".missing"));
+            Assert.Equal(new[] { "1", "", "" }, list.Select(b => b.Id));                // ID= comes after Connect=
         }
         finally { File.Delete(file); }
+    }
+
+    [Fact]
+    public void A1cWebPublicationGivesTheUserListBeforeALogin()
+    {
+        // GET /juicy/e1cib/users on 8.3.27, as served (UTF-8 BOM, CRLF, trailing newline).
+        Assert.Equal(new[] { "Бухгалтер", "Главный бухгалтер Алишер", "ГлавныйБ" },
+            OneCUsers.ParseUsers("\uFEFFБухгалтер\r\nГлавный бухгалтер Алишер\r\nГлавныйБ\r\n"));
+        Assert.Empty(OneCUsers.ParseUsers(""));
+
+        // inetpub\wwwroot\juicy\default.vrd as 1C's webinst wrote it.
+        const string vrd = "\uFEFF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<point xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" " +
+                           "base=\"/juicy\" ib=\"Srvr=win-11-2070:2541;Ref=juicy_garden;\">\r\n<ws pointEnableCommon=\"true\"/>\r\n</point>";
+        var pub = OneCUsers.ParseVrd(vrd.TrimStart('\uFEFF'), "http://localhost")!;
+        Assert.Equal(("http://localhost/juicy", "win-11-2070:2541", "juicy_garden"), (pub.Url, pub.Server, pub.Ref));
+        Assert.Null(OneCUsers.ParseVrd("<point base=\"/f\" ib=\"File=&quot;D:\\1C\\f&quot;;\"/>", "http://localhost"));   // a file base
+
+        var juicy = new LauncherBase("juicy_garden", LauncherKind.Server, "", "WIN-11-2070:2541", "JUICY_GARDEN", "");
+        Assert.Equal(pub, OneCUsers.For(juicy, new[] { pub }));
+        Assert.Null(OneCUsers.For(juicy with { Server = "win-11-2070" }, new[] { pub }));                            // port 1541 ≠ 2541
+        Assert.Null(OneCUsers.For(juicy with { Ref = "kan" }, new[] { pub }));
+        Assert.True(OneCUsers.SameCluster("localhost:2541", Environment.MachineName + ":2541"));
+        Assert.True(OneCUsers.SameCluster("srv", "SRV:1541"));
+    }
+
+    [Fact]
+    public void A1cLoginHistoryGivesTheUsersWithoutALogin()
+    {
+        // As 1C 8.3.27 wrote it for juicy_garden (UTF-8 BOM, CRLF).
+        const string one = "﻿{1,0,\"\",\"\",0,1,\r\n{0,1,\r\n{\"Главный бухгалтер Алишер\"}\r\n},\"\",0,\r\n{}\r\n}";
+        Assert.Equal(new[] { "Главный бухгалтер Алишер" }, LauncherBases.ParseLoginHistory(one));
+        Assert.Equal(new[] { "Admin", "Кассир \"1\"" },
+            LauncherBases.ParseLoginHistory("{1,0,\"\",\"\",0,1,{0,2,{\"Admin\",\"Кассир \"\"1\"\"\"}},\"\",0,{}}"));
+        Assert.Empty(LauncherBases.ParseLoginHistory("{1,0,\"\",\"\",0,1,{0,0,{}},\"\",0,{}}"));
+        Assert.Empty(LauncherBases.ParseLoginHistory("garbage"));
+
+        string root = Path.Combine(Path.GetTempPath(), "aiba-1cv8-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var b = new LauncherBase("juicy_garden", LauncherKind.Server, "", "win-11-2070:2541", "juicy_garden", "", "992fad84");
+            Directory.CreateDirectory(Path.Combine(root, "1C", "1cv8", b.Id));
+            File.WriteAllText(Path.Combine(root, "1C", "1cv8", b.Id, "lognhist.reg"), one, new System.Text.UTF8Encoding(false));
+            Assert.Equal(new[] { "Главный бухгалтер Алишер" }, LauncherBases.RecentUsers(b, root, root + "-none"));
+            Assert.Empty(LauncherBases.RecentUsers(b with { Id = "" }, root, root));
+            Assert.Empty(LauncherBases.RecentUsers(b with { Id = "..\\x" }, root, root));   // never a path out of 1cv8
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
     [Fact]

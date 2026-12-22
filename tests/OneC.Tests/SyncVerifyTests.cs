@@ -111,7 +111,28 @@ public sealed class SyncVerifyTests : IDisposable
         var rec = new Recovery(_db, new VerifyRunner(_db, _onec));
         var tables = new[] { Cat, Doc, Acc };
         var seen = new List<long>();
-        for (int i = 0; i < 4; i++) seen.Add((await rec.FallbackTurnAsync("b", tables, CancellationToken.None))!.Scanned);
+        for (int i = 0; i < 4; i++)
+        {
+            seen.Add((await rec.FallbackTurnAsync("b", tables, CancellationToken.None))!.Scanned);
+            // The full rotation runs once per Recovery.FullRotationEvery; between two turns here that time "passed".
+            _db.Write(tx => tx.DeleteMeta(Recovery.FullDueKey("b")));
+        }
         Assert.Equal(new long[] { 20, 10, 20, 10 }, seen);                    // Cat, Doc, Cat, Doc — registers follow their documents
+    }
+
+    [Fact]
+    public async Task FallbackChecksRecentDocumentsEveryTurnAndTheFullRotationLess()
+    {
+        // A base with no readable log: a new document must reach the cloud within minutes (old poller ~1 min), not
+        // after the rotation reaches its table (25 tables × 15 min ≈ 6 h).
+        var rec = new Recovery(_db, new VerifyRunner(_db, _onec));
+        var tables = new[] { Cat, Doc, Acc };
+        await rec.FallbackTurnAsync("b", tables, CancellationToken.None);                       // first turn: full rotation of Cat
+        Assert.Null(await rec.FallbackTurnAsync("b", tables, CancellationToken.None));          // the rotation waits its 15 min
+        var now = DateTime.UtcNow;
+        var fresh = FakeOneC.DocumentRow(500, new DateTime(now.Year, now.Month, 1));
+        _onec.Tables["Doc"].Add(fresh);
+        await rec.FallbackTurnAsync("b", tables, CancellationToken.None);                       // quick check only
+        Assert.Contains(_db.Read(tx => tx.PeekWork("b", 1000)), w => w.ObjectKey == (string)fresh["id"]! && w.Table == Doc.Table);
     }
 }
